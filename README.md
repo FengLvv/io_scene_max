@@ -1,92 +1,73 @@
-# Autodesk MAX Importer (.max)
+# Autodesk MAX Importer for Blender
 
+[简体中文](README.zh-CN.md)
 
----  
+Import meshes, materials, cameras, lights and animation directly from a `.max` file. The extension reads the scene data saved by 3ds Max and loads referenced images from disk. Blender is the only application required for import.
 
+This fork ships version **1.9.5**, based on upstream **1.9.4**. The extension manifest declares **Blender 4.2.0** as its minimum version. Import and installation have been tested on **Blender 5.2 LTS and 5.3**. [Extension manifest](source/blender_manifest.toml) · [Upstream repository](https://github.com/nrgsille76/io_scene_max)
 
-**Category**  
-&nbsp;&nbsp; Import-Export  
+## Install and import
 
-**Menu**  
-&nbsp;&nbsp; `File --> Import/Export --> Autodesk MAX (.max)`  
+1. From the root of this repository, run the following commands to build and validate the installable ZIP. Use the path to your Blender executable if `blender` is not on your PATH.
 
-**Version**  
-&nbsp;&nbsp; 1.9.5 (local direct-import build)
+   ```sh
+   blender --background --factory-startup -c extension build --source-dir=./source
+   blender --background --factory-startup -c extension validate ./io_scene_max-1.9.5.zip
+   ```
 
-**Authors**  
-&nbsp;&nbsp; Sebastian Schrand, Jens M. Plonka, Philippe Lagadec,  
+2. In Blender, open **Edit → Preferences → Get Extensions**. From the menu at the top right, choose **Install from Disk**, select `io_scene_max-1.9.5.zip` and enable the extension.
+3. Choose **File → Import → Autodesk MAX (.max)** and select your scene. If Blender reports warnings, open the **Text Editor** and select **MAX Import Report** from the text datablock menu to see skipped objects, missing textures and approximations.
 
-**Maintainer**  
-&nbsp;&nbsp; Sebastian Sille (NRGSille)  
+## Supported assets
 
----  
-
-This add-on is used as [Blender](https://www.blender.org) extension and is hosted on the [Blender Extensions Platform](https://extensions.blender.org/add-ons/io-scene-max).  
-It was written and is maintained by [NRG Sille](https://github.com/nrgsille76) with code used from FreeCAD [Importer3D](https://github.com/jmplonka/Importer3D) and the [olefile](https://github.com/decalage2/olefile) parser. 
-Bug reports can be reported and will be tracked on the [Issue page](https://github.com/nrgsille76/io_scene_max/issues) on this website. 
-<br>
-
-
-From the repository root, build the extension with Blender's factory startup settings:
-* `blender --background --factory-startup -c extension build --source-dir=./source`
-
----
-
-For more information about Blender extensions refer to the [documentation](https://extensions.blender.org/about).
-
-## Direct import of common assets
-
-In Blender, choose **File → Import → Autodesk MAX (.max)**. The importer reads the data saved in the file and loads
-external images from disk. Blender is the only application required at import time.
-
-| Asset | Imported data |
+| Asset | What Blender imports |
 | --- | --- |
-| Meshes | Editable Mesh and Editable Poly topology, including saved polygon edges, UVW, vertex color, alpha and illumination, smoothing groups, per-face material IDs and explicit corner normals. Geometry from another class can also be recovered when it stores the same complete mesh layout directly. |
-| Primitives | Supported parameter blocks for boxes, planes, spheres, cones, cylinders, tori, capsules, tubes and geospheres. Generated topology and UV coordinates can differ from the original primitive. |
-| Scene organization | Parent links by source node, object offsets, group heads, layers as collections, compatible instances and static affine transforms. |
-| Curves and scene objects | Saved Bézier splines, basic shape parameters, text outlines and editable TextPlus characters. Standard perspective and orthographic cameras, Physical Camera lens settings, standard lights, supported photometric lights and look-at targets. |
-| Materials | Basic Principled values and maps from recognized layouts, including standard Bitmap tiling, explicit UV channel selection and UDIM paths. File asset tables retain Unicode paths. Missing or ambiguous images and unsupported material slots are reported. |
-| Rig and animation | Generic Bone objects, recognized Skin records, supported PRS tracks and ordinary Morpher channels as editable shape keys. Imported tracks can use linear interpolation. |
+| Meshes | Editable Mesh and Editable Poly topology, saved polygon edges, UVW, vertex color, alpha and illumination, smoothing groups, per-face material IDs and explicit corner normals. Other geometry classes can be recovered when they store the same complete mesh layout directly. |
+| Primitives | Boxes, planes, spheres, cones, cylinders, tori, capsules, tubes and geospheres from recognized parameter blocks. Reconstructed topology and UVs can differ from the original. |
+| Scene organization | Parent links, object offsets, group heads, layers as collections, compatible instances that share mesh data, and static affine transforms. |
+| Curves, cameras and lights | Saved Bézier splines, basic shapes, text outlines and editable TextPlus characters. Perspective and orthographic cameras, Physical Camera lens settings, standard and supported photometric lights, and look-at targets. |
+| Materials and textures | Principled BSDF inputs and image maps from recognized layouts, including Bitmap tiling, explicit UV channels and UDIM paths. Asset tables preserve Unicode paths. The import report identifies missing or ambiguous images and unsupported material slots. |
+| Rigs and animation | Generic bones, supported Skin weights and position, rotation and scale tracks. Ordinary Morpher channels become editable shape keys. Some imported tracks use linear interpolation. |
 
-The importer uses the saved base mesh for recognized modifier stacks when available. Results can differ from the final
-Max viewport shape. The **MAX Import Report** text datablock lists skipped types, fallbacks and missing resources.
-Vertex alpha is available as the `max_vertex_alpha` face-corner attribute and in the alpha component of an imported
-`Color` layer. Vertex lighting uses `Illumination`. Nonzero UVW depth uses a companion attribute such as `UVMap_W`.
-Mapping channels beyond Blender's native UV layer limit use named three-component face-corner attributes.
+Vertex alpha is stored per face corner in `max_vertex_alpha` and in the alpha component of the `Color` layer when present. Vertex illumination uses `Illumination`. Nonzero UVW depth is available in a companion attribute such as `UVMap_W`. Channels beyond Blender’s UV layer limit use named three-component face-corner attributes.
 
-Known limits include unknown binary layouts, animated shear, progressive morph targets, font layout, advanced optics
-and renderer-specific shading. Photometric lights retain saved units and values as properties. Blender light power is
-approximate. Particle Flow, Biped solvers, and procedural objects such as Loft and Teapot can lack a finished mesh in
-the file. The import report identifies skipped objects and approximations.
+### Import limits
 
-Run the integration smoke checks inside an isolated Blender session. Fixture arguments are optional and point to a local
-Studio template file or presets directory. Fixture files are supplied separately from the extension.
+For recognized modifier stacks, Blender imports the saved base mesh when available. The result can differ from the final 3ds Max viewport. Particle Flow, Biped solvers and procedural objects such as Loft and Teapot may contain only the instructions for generating a result. A finished mesh must be stored in a recognized layout to recover that geometry directly.
 
-```sh
-blender --background --factory-startup --python-exit-code 1 --python tests/smoke_import.py -- --studio "/path/to/Studio.template/scene.max" --presets "/path/to/presets"
-```
+Animated shear, progressive morph targets, font layout, advanced optics, renderer-specific shaders and undocumented binary layouts have limited support. Photometric lights retain their saved units and values as custom properties. Their power in Blender is approximate.
 
-Run the corpus audit with one or more fixture files or directories.
+## Verification
 
-```sh
-blender --background --factory-startup --python-exit-code 1 --python tests/audit_corpus.py -- --all-skipped "/path/to/fixtures"
-```
-
-### Verification of the 1.9.5 local build
-
-Blender 5.2 LTS and 5.3 each imported the same 119 real MAX files. Each run produced scene objects in 117 files
-and recorded zero file or object import exceptions. Two Particle Flow presets, `air_Fire Flies.max` and
-`air_Magic Dust.max`, produced no supported objects. Some files that did import also contained skipped objects.
-Both Blender versions installed the built extension in a temporary profile and imported 87 objects from the Studio template.
+Blender 5.2 LTS and 5.3 each processed the same **119 real MAX files**. On each version, **117 files** produced scene objects, with zero file or object import exceptions. The two remaining files were Particle Flow presets, `air_Fire Flies.max` and `air_Magic Dust.max`. Some imported scenes also contained unsupported objects. Both versions installed the extension ZIP in a temporary profile and imported **87 objects** from the Studio template.
 
 | Fixture | Values checked in Blender |
 | --- | --- |
-| `Arm-skinned.max` | Four bones in a chain, three vertex groups, weights on all 154 mesh vertices. |
-| `morph-completed.max` | Nine morph channels on 6,292 vertices, with saved expression weights at selected animation times. |
+| `Arm-skinned.max` | Four bones in a chain, three vertex groups and weights on all 154 mesh vertices. |
+| `morph-completed.max` | Nine morph channels on 6,292 vertices, with expression weights checked at selected animation times. |
 | `earth_Man Turn To Sand.max` | All 14,428 face-corner alpha values matched the source, including values above one. |
-| Studio template | Shared wheel geometry, a 40 mm lens on a 36 mm sensor, three rectangular photometric lights with their stored dimensions, and glass transmission and IOR. |
-| `air_Bubble Pin Burst.max` | Geosphere restored at its stored radius with 162 vertices, 320 triangular faces, smooth shading and UVs. |
+| Studio template | Shared wheel geometry, a 40 mm lens on a 36 mm sensor, three rectangular photometric lights with their stored dimensions, and glass transmission and index of refraction. |
+| `air_Bubble Pin Burst.max` | A geosphere at its stored radius with 162 vertices, 320 triangles, smooth shading and UVs. |
 
-Synthetic cases cover data layouts absent from the corpus, including the standard mesh fallback for an unknown geometry
-class and a tube with zero height. These checks verify selected values and object structure. Renderer appearance and
-undocumented third-party formats have separate compatibility limits.
+Synthetic tests cover additional cases, including an unknown geometry class with a standard mesh layout and a tube with zero height. These checks cover object structure and selected values. Final rendered appearance depends on the Blender materials and lighting.
+
+### Run the checks
+
+Run the smoke test from the repository root.
+
+```sh
+blender --background --factory-startup --python-exit-code 1 --python tests/smoke_import.py
+```
+
+To check real scenes, supply your own Studio template and presets, or audit a directory of `.max` files. The fixture files are distributed separately.
+
+```sh
+blender --background --factory-startup --python-exit-code 1 --python tests/smoke_import.py -- --studio "/path/to/Studio.template/scene.max" --presets "/path/to/presets"
+blender --background --factory-startup --python-exit-code 1 --python tests/audit_corpus.py -- --all-skipped "/path/to/fixtures"
+```
+
+## Credits and upstream
+
+The upstream project credits Sebastian Schrand, Jens M. Plonka and Philippe Lagadec. Sebastian Sille (NRGSille) maintains the upstream extension, which incorporates code from FreeCAD Importer3D and olefile. [Importer3D](https://github.com/jmplonka/Importer3D) · [olefile](https://github.com/decalage2/olefile)
+
+[Upstream extension on Blender Extensions](https://extensions.blender.org/add-ons/io-scene-max) · [Upstream issue tracker](https://github.com/nrgsille76/io_scene_max/issues) · [About Blender Extensions](https://extensions.blender.org/about) · [Repository license](LICENSE)
