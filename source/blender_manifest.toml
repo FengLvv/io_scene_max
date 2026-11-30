@@ -1,8 +1,8 @@
 schema_version = "1.0.0"
 id = "io_scene_max"
 name = "Import Autodesk MAX (.max)"
-version = "1.9.4"
-tagline = "Import 3DSMAX meshes & materials"
+version = "1.9.5"
+tagline = "Import saved scene assets from Autodesk MAX files"
 maintainer = "NRG Sille <nrgsille@gmx.de>"
 type = "add-on"
 tags = ["Import-Export", "Mesh", "Material"]

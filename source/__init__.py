@@ -4,7 +4,7 @@
 
 
 __author__ = "Sebastian Sille <nrgsille@gmail.com>"
-__version__ = "1.9.4"
+__version__ = "1.9.5"
 __date__ = "18 Nov 2023"
 
 
@@ -61,9 +61,10 @@ class ImportMax(bpy.types.Operator, ImportHelper):
                ('PRIMITIVE', "Primitive".rjust(13), "", 'CUBE', 0x4),
                ('EMPTY', "Empty".rjust(11), "", 'EMPTY_AXIS', 0x8),
                ('ARMATURE', "Armature".rjust(11), "", 'ARMATURE_DATA', 0x10),
+               ('ANIMATION', "Animation".rjust(11), "", 'ACTION', 0x20),
                ),
-        description="Object types to import",
-        default={'MATERIAL', 'UV', 'PRIMITIVE', 'EMPTY', 'ARMATURE'},
+        description="Scene data to import when it is stored in a supported MAX format",
+        default={'MATERIAL', 'UV', 'PRIMITIVE', 'EMPTY', 'ARMATURE', 'ANIMATION'},
     )
     use_collection: BoolProperty(
         name="Collection",
@@ -125,7 +126,6 @@ class IO_FH_max(bpy.types.FileHandler):
     bl_idname = "IO_FH_max"
     bl_label = "3DS MAX"
     bl_import_operator = "import_scene.max"
-    bl_export_operator = "export_scene.max"
     bl_file_extensions = ".max"
 
     @classmethod

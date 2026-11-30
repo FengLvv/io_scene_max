@@ -24,7 +24,7 @@ import array
 import struct
 import mathutils
 from pathlib import Path
-from bpy_extras.image_utils import load_image
+from typing import NamedTuple
 from bpy_extras.node_shader_utils import PrincipledBSDFWrapper
 
 
@@ -50,15 +50,14 @@ TYP_SHORT = {0x103, 0x105, 0x99C, 0x2500, 0x3005}
 TYP_LINK = {0x1020, 0x1030, 0x1050, 0x1080, 0x3002, 0x4003}
 TYP_NAME = {0x340, 0x456, 0x962, 0x10A0, 0x1010, 0x1230, 0x4001}
 TYP_ARRAY = {0x102, 0x96A, 0x96B, 0x96C, 0x9ED, 0x2501, 0x2503, 0x2504, 0x2505, 0x2511}
-UNPACK_BOX_DATA = struct.Struct('<HIHHBff').unpack_from  # Index, int, 2short, byte, 2float
+PACKED_PRIMITIVE_PARAMETER_SIZE = struct.calcsize('<HIHHBff')
 INVALID_NAME = re.compile('^[0-9].*')
 
 FLOAT_POINT = 0x71F11549498702E7  # Float Wire
 MATRIX_POS = 0xFFEE238A118F7E02  # Position XYZ
 MATRIX_ROT = 0x3A90416731381913  # Rotation Wire
 MATRIX_SCL = 0xFEEE238B118F7C01  # Scale XYZ
-BIPED_OBJ = 0x0000000000009125  # Biped Object
-BIPED_ANIM = 0x78C6B2A6B147369  # Biped SubAnim
+BONE = 0x2ECCA84028BF6E8D
 EDIT_MESH = 0x00000000E44F10B3  # Editable Mesh
 EDIT_POLY = 0x192F60981BF8338D  # Editable Poly
 POLY_MESH = 0x000000005D21369A  # PolyMeshObject
@@ -74,8 +73,9 @@ ARCH_MTL = 0x4A16365470B05735  # ArchMtl
 VRAY_MTL = 0x7034695C37BF3F2F  # VRayMtl
 VTWO_MTL = 0x11731B4B6066686A  # VRay2SidedMtl
 SHEL_MTL = 0x0000000046EE536A  # Shellac
-BOOLEAN = 0x1BBAC5F7BC209AF  # Boolean
 DUMMY = 0x0000000000876234  # Dummy
+LAYER = 0x1DBA1DF07E9858FE
+POINT = 0x2013
 PLANE = 0x77566F65081F1DFC  # Plane
 CONE = 0x00000000A86C23DD  # Cone
 
@@ -105,10 +105,8 @@ DLL_DIR_LIST = []
 CLS_DIR3_LIST = []
 VID_PST_QUE = []
 SCENE_LIST = []
+META_DATA = []
 
-object_list = []
-parent_dict = {}
-matrix_dict = {}
 
 
 def get_valid_name(name):
@@ -548,10 +546,10 @@ class ImportMaxFile:
             filename = filename.split('/')
         node = self.root
         for name in filename:
-            for kid in node.kids:
-                if kid.name.lower() == name.lower():
-                    break
-            node = kid
+            match = next((kid for kid in node.kids if kid.name.lower() == name.lower()), None)
+            if match is None:
+                raise OSError(f"MAX stream not found: {name}")
+            node = match
         return node.sid
 
     def openstream(self, filename):
@@ -631,6 +629,8 @@ class ByteArrayChunk(MaxChunk):
             self.data = metadict
 
     def set_data(self, data):
+        if self.types in {0x1010, 0x2511}:
+            self.raw_data = data
         if (self.types in TYP_NAME):
             self.set_string(data)
         elif (self.types in TYP_LINK):
@@ -745,6 +745,8 @@ class ChunkReader(object):
             siz, = struct.unpack("<q", data[offset + header:offset + header + 8])
             header += 8
             chunksize = siz & MAXFILE_SIZE
+        if chunksize < header or offset + chunksize > len(data):
+            raise ValueError(f"Invalid MAX chunk size at offset {offset}")
         if (siz < 0):
             chunk = conReader(superid, typ, level, number, chunksize, data, primReader)
         else:
@@ -755,48 +757,15 @@ class ChunkReader(object):
 
 
 class Mesh3d(object):
-    """Class representing a editable poly mesh object."""
+    """Editable Mesh and Editable Poly data in file order."""
     def __init__(self):
         self.verts = []
+        self.edge_records = None
         self.faces = []
-        self.polys = []
-        self.cords = []
-        self.uvids = []
-        self.maps = []
+        self.maps = {}
         self.mats = []
-        self.points = None
-        self.tris = None
-
-    def __str__(self):
-        coordsize = [len(crds) // 3 for crds in self.cords]
-        return "[%d-%s][%d][%d-%s]" % (len(self.verts) // 3,
-                                       '/'.join("%d" % c for c in coordsize),
-                                       len(self.polys) // 2, len(self.faces),
-                                       '/'.join("%d" % len(u) for u in self.uvids))
-
-    def set(self, indices):
-        for point in indices:
-            ply = point.points
-            key = point.group
-            self.mats.append(key)
-            self.faces.append(ply)
-
-
-class Point3d(object):
-    """Class representing a three dimensional vector plus pointflag."""
-    def __init__(self):
-        self.points = None
-        self.flags = 0
-        self.group = 0
-        self.flag1 = 0
-        self.flag2 = 0
-        self.flag3 = 0
-        self.fbits = []
-
-    def __str__(self):
-        return "[%s]:'%X'%x,%x,%x[%s]" % ('/'.join("%d" % p for p in self.points),
-                                         self.group, self.flag1, self.flag2, self.flag3,
-                                         ','.join("%x" % f for f in self.fbits))
+        self.smoothing = []
+        self.notes = []
 
 
 class Material(object):
@@ -820,7 +789,7 @@ def get_node(index):
     if isinstance(index, tuple):
         index = index[0]
     global SCENE_LIST
-    if (index < len(SCENE_LIST[0].children)):
+    if SCENE_LIST and 0 <= index < len(SCENE_LIST[0].children):
         return SCENE_LIST[0].children[index]
     return None
 
@@ -860,14 +829,22 @@ def get_dll(chunk):
     return None
 
 
-def get_metadata(index):
-    global META_DATA
+def get_metadata(reference):
+    if not isinstance(reference, bytes) or len(reference) not in (4, 16):
+        return None
+    if isinstance(META_DATA, dict):
+        if len(reference) == 16:
+            return META_DATA.get(reference)
+        # Some shader layouts store a single GUID word. Use it only if unambiguous.
+        matches = {path for uid, path in META_DATA.items() if reference in (uid[:4], uid[-4:])}
+        return matches.pop() if len(matches) == 1 else None
+    index = int.from_bytes(reference[-4:], 'little')
     pathdata = META_DATA[0].data if META_DATA else None
     if pathdata:
         pathname = pathdata.get(index)
         if pathname is None:
             for key, uid in pathdata.items():
-                if index in uid[2]:
+                if len(uid) > 2 and index in uid[2]:
                     return uid[0][1]
         else:
             return pathname[0][1]
@@ -894,6 +871,8 @@ def get_super_id(chunk):
 
 
 def get_cls_name(chunk):
+    if chunk is None:
+        return "No object data"
     clid = get_class(chunk)
     if (clid and clid.get_first(0x2042)):
         cls_name = clid.get_first(0x2042).data
@@ -916,10 +895,12 @@ def get_references(chunk):
 
 def get_reference(chunk):
     references = {}
+    if chunk is None:
+        return references
     refs = chunk.get_first(0x2035)
     if (refs):
         offset = 1
-        while offset < len(refs.data):
+        while offset + 1 < len(refs.data):
             key = refs.data[offset]
             offset += 1
             idx = refs.data[offset]
@@ -984,26 +965,30 @@ def calc_point_float(data):
     return points
 
 
-def calc_point_3d(chunk):
+def get_poly_faces(chunk):
     data = chunk.data
     count, offset = get_long(data, 0)
-    pointlist = []
-    while (offset < len(data)):
-        pt = Point3d()
-        long, offset = get_long(data, offset)
-        pt.points, offset = get_longs(data, offset, long)
-        pt.flags, offset = get_short(data, offset)
-        if ((pt.flags & 0x01) != 0):
-            (pt.flag1, pt.flag2), offset = get_shorts(data, offset, 2)
-        if ((pt.flags & 0x08) != 0):
-            pt.group, offset = get_short(data, offset)
-        if ((pt.flags & 0x10) != 0):
-            pt.flag3, offset = get_long(data, offset)
-        if ((pt.flags & 0x20) != 0):
-            pt.fbits, offset = get_longs(data, offset, 2 * (long - 3))
-        if (len(pt.points) > 0):
-            pointlist.append(pt)
-    return pointlist
+    faces = []
+    materials = []
+    smoothing = []
+    for _ in range(count):
+        degree, offset = get_long(data, offset)
+        if degree * 4 + 2 > len(data) - offset:
+            raise ValueError("Invalid Editable Poly face degree")
+        vertices, offset = get_longs(data, offset, degree)
+        flags, offset = get_short(data, offset)
+        if flags & 0x01:
+            _, offset = get_long(data, offset)
+        material, offset = get_short(data, offset) if flags & 0x08 else (0, offset)
+        group, offset = get_long(data, offset) if flags & 0x10 else (0, offset)
+        if flags & 0x20:
+            offset += 8 * max(0, degree - 3)
+            if offset > len(data):
+                raise ValueError("Incomplete Editable Poly triangulation")
+        faces.append(vertices)
+        materials.append(material)
+        smoothing.append(group)
+    return faces, materials, smoothing
 
 
 def get_point(floatval, default=0.0):
@@ -1046,24 +1031,28 @@ def get_point_array(values):
 
 
 def get_mesh_polys(data):
-    count, offset = get_long(data, 0)
+    count = i32(data)
+    end = 4 + count * 20
+    if len(data) < end:
+        raise ValueError("Incomplete Editable Mesh face buffer")
     polygons = []
     mats = []
-    while count > 0:
-        poly, offset = get_longs(data, offset, 3)
-        edge, offset = get_long(data, offset)
-        (flag, mat), offset = get_shorts(data, offset, 2)
-        polygons.append(poly)
-        mats.append(mat)
-        count -= 1
-    return polygons, mats
+    smoothing = []
+    for a, b, c, group, flags in struct.iter_unpack("<IIIII", memoryview(data)[4:end]):
+        polygons.append((a, b, c))
+        mats.append(flags >> 16)
+        smoothing.append(group)
+    return polygons, mats, smoothing
 
 
 def get_face_chunks(chunk):
-    faceflags = get_long(chunk.data)
     facechunk = chunk.get_first(0x0110)
+    if facechunk is None:
+        return (), 0
     matlchunk = chunk.get_first(0x0130)
     size, step = get_long(facechunk.data)
+    if size * 4 > len(facechunk.data) - step:
+        return (), 0
     face, step = get_longs(facechunk.data, step, size)
     matid = get_short(matlchunk.data)[0] if matlchunk else 0
     return face, matid
@@ -1075,6 +1064,8 @@ def get_poly_data(chunk):
     data = chunk.data
     while (offset < len(data)):
         count, offset = get_long(data, offset)
+        if count * 4 > len(data) - offset:
+            raise ValueError("Incomplete polygon index buffer")
         points, offset = get_longs(data, offset, count)
         polylist.append(points)
     return polylist
@@ -1082,40 +1073,55 @@ def get_poly_data(chunk):
 
 def get_poly_loops(chunk):
     looplist = []
+    materials = []
     data = chunk.data
-    counts, offset = get_long(data)
-    while (offset < len(data)):
-        count, offset = get_long(data, offset)
+    _, offset = get_long(data)
+    while offset < len(data):
+        material_flags, offset = get_long(data, offset)
         point, offset = get_longs(data, offset, 2)
         (lp, sp), offset = get_longs(data, offset, 2)
-        flags, offset = get_long(data, offset)
+        _, offset = get_long(data, offset)
         loops = (*point, lp) if sp == FREESECT else point + (lp, sp)
         looplist.append(loops)
-    return looplist
+        materials.append(material_flags >> 16)
+    return looplist, materials
 
 
 def get_uvw_coords(chunk):
-    offset = 0
-    uvindex = []
     data = chunk.data
-    while (offset < len(data)):
-        idx, offset = get_long(data, offset)
-        uvindex.append(idx)
-    cnt = uvindex.pop(0)
-    facelist = list(zip(*[iter(uvindex)]*3))
-    uvindex.clear()
-    return facelist
+    count = i32(data)
+    if len(data) != 4 + count * 12:
+        raise ValueError("Invalid map face buffer size")
+    return list(struct.iter_unpack("<III", memoryview(data)[4:]))
 
 
-def get_tri_data(chunk):
-    vindex = []
-    data = chunk.data
-    head, offset = get_long(data)
-    while (offset < head):
-        idx, offset = get_long(data, offset)
-        vindex.append(idx)
-    triangles = list(zip(*[iter(vindex)]*3))
-    return triangles
+def read_mesh_maps(mesh, chunks, channel_types, coord_type, face_type,
+                   read_coords, read_faces, default_channel=None):
+    channel = default_channel
+    coordinates = None
+    faces = None
+
+    def save_channel():
+        if channel is None or (coordinates is None and faces is None):
+            return
+        if coordinates is None or faces is None:
+            mesh.notes.append(f"Map channel {channel} has incomplete data")
+            return
+        try:
+            mesh.maps[channel] = read_coords(coordinates.data), read_faces(faces)
+        except (struct.error, ValueError) as exc:
+            mesh.notes.append(f"Map channel {channel}: {exc}")
+
+    for chunk in chunks:
+        if chunk.types in channel_types:
+            save_channel()
+            channel = struct.unpack_from("<i", chunk.data)[0] if len(chunk.data) >= 4 else None
+            coordinates = faces = None
+        elif chunk.types == coord_type:
+            coordinates = chunk
+        elif chunk.types == face_type:
+            faces = chunk
+    save_channel()
 
 
 def get_property(properties, idx):
@@ -1124,6 +1130,67 @@ def get_property(properties, idx):
             if (get_short(child.data, 0)[0] == idx):
                 return child
     return None
+
+
+class BitmapTexture(NamedTuple):
+    path: str
+    scale: tuple[float, float] | None = None
+    notes: tuple[str, ...] = ()
+    channel: int = 1
+
+
+def bitmap_texture(path, chunk, placement):
+    # Classic Bitmap's Standard UV Generator stores placement in a ParamBlock.
+    if get_guid(chunk) != 0x0240 or get_super_id(placement) != 0x0C20:
+        return BitmapTexture(path)
+
+    def scalar(chunk_type, default):
+        field = placement.get_first(chunk_type)
+        return get_long(field.data)[0] if field and isinstance(field.data, bytes) and len(field.data) == 4 else default
+
+    flags = scalar(0x9002, 3)
+    if scalar(0x9005, 0) or scalar(0x9009, 4) != 4:
+        return BitmapTexture(path, notes=('Bitmap projection was approximated with active UVs',))
+    if flags & 0x08000000:
+        return BitmapTexture(path, notes=('Bitmap placement mode was approximated with active UVs',))
+    channel = scalar(0x900B, 1)
+    notes = []
+    if not 1 <= channel <= 99:
+        notes.append(f'Invalid Bitmap map channel {channel}; used active UVs')
+        channel = 1
+    if (flags & 0x3F) != 3:
+        notes.append('Bitmap wrapping or noise was approximated with standard repeat')
+
+    references = get_references(placement)
+    params = references[0] if references else None
+    if get_guid(params) != 0x08:
+        return BitmapTexture(path, notes=tuple(notes), channel=channel)
+    version = params.get_first(5)
+    if not version or version.data != b'\x06\x00':
+        return BitmapTexture(path, notes=tuple(notes), channel=channel)
+    values = {}
+    for parameter in params.children:
+        if not parameter.children:
+            continue
+        index = parameter.get_first(3)
+        if not index or not isinstance(index.data, bytes) or len(index.data) != 4:
+            continue
+        index = get_long(index.data)[0]
+        if index > 6:
+            continue
+        field = parameter.get_first(0x0100)
+        if field and isinstance(field.data, bytes) and len(field.data) == 4:
+            value = get_float(field.data)[0]
+            if math.isfinite(value):
+                values[index] = value
+            else:
+                notes.append('Invalid Bitmap placement value was skipped')
+        else:
+            notes.append('Driven Bitmap placement was approximated with static UVs')
+    if any(values.get(index, 0.0) for index in (0, 1, 4, 5, 6)):
+        notes.append('Bitmap offset or rotation was approximated with unshifted UVs')
+    scale = (values.get(2, 1.0), values.get(3, 1.0))
+    return BitmapTexture(path, scale if scale != (1.0, 1.0) else None, tuple(dict.fromkeys(notes)), channel)
 
 
 def get_bitmap(chunk):
@@ -1151,29 +1218,33 @@ def get_bitmap(chunk):
                     for block in parameters[1].children:
                         if (block.children and get_guid(block) == 0x3333):
                             matlib = block.children[0]
-        if (matlib and matlib.data):
-            idsize = len(matlib.data[:-4])
-            metaidx = get_longs(matlib.data, idsize, len(matlib.data[idsize:]) // 4)[0]
-            pathstring = get_metadata(metaidx[0])
-        return pathstring
+        if (matlib and isinstance(matlib.data, bytes) and len(matlib.data) >= 4):
+            pathstring = get_metadata(matlib.data) or pathstring
+        if isinstance(pathstring, str) and pathstring:
+            return bitmap_texture(pathstring, chunk, parameters[0] if parameters else None)
     return None
 
 
 def get_texmap(chunk):
-    texpath = None
     parameters = get_references(chunk)
+    if not parameters:
+        return None
     attributes = get_references(parameters[0])
+    if len(attributes) < 2:
+        return None
     properties = get_references(attributes[1])
     for prop in properties:
+        if prop is None:
+            continue
         propname = next(
             (pc.data.decode("UTF-16", "ignore") for pc in prop.children if pc.types == 1), None)
         if propname == "filename":
             view = next(
-                (ck.children[3] for ck in prop.children if ck.types == 3), None)
-            if view:
-                uid = get_long(view.children[0].data, 0)[0] 
-                texpath = get_metadata(uid)
-    return texpath
+                (ck.children[3] for ck in prop.children if ck.types == 3 and len(ck.children) > 3), None)
+            if view and view.children:
+                path = get_metadata(view.children[0].data)
+                return path if isinstance(path, str) and path else None
+    return None
 
 
 def get_material_name(reference):
@@ -1247,92 +1318,62 @@ def get_standard_material(refs):
             material.set('refraction', get_value(parablock, 0x06))
             material.set('opacity', get_value(parablock, 0x01))
             if (bitmap is not None):
-                material.set('bitmap', Path(bitmap).name)
+                material.set('bitmap', bitmap)
             if (glossmap is not None):
-                material.set('glossmap', Path(glossmap).name)
+                material.set('glossmap', glossmap)
             if (transmap is not None):
-                material.set('transmap', Path(transmap).name)
+                material.set('transmap', transmap)
             if (normalmap is not None):
-                material.set('normalmap', Path(normalmap).name)
+                material.set('normalmap', normalmap)
     except Exception as exc:
         print("\t'StandardMtl' Error:", exc)
     return material
 
 
 def get_standard_surface(arnold):
-    material = None
-    try:
-        if (len(arnold) >= 2):
-            shader = arnold[1]
-            material = Material()
-            shadertree = get_references(shader)
-            for shade in shadertree:
-                socket_name = next(
-                    (sk.data.decode("UTF-16", "ignore") for sk in shade.children if sk.types == 1), None)
-                if socket_name == "base_color":
-                    socket_color = next(
-                        (get_parameter(sk, 1) for sk in shade.children if sk.types == 3), (0.0, 0.0, 0.0))
-                    material.set('diffuse', socket_color)
-                elif socket_name == "specular_color":
-                    socket_color = next(
-                        (get_parameter(sk, 1) for sk in shade.children if sk.types == 3), (0.0, 0.0, 0.0))
-                    material.set("specular", socket_color)
-                elif socket_name == "emission_color":
-                    socket_color = next(
-                        (get_parameter(sk, 1) for sk in shade.children if sk.types == 3), (0.0, 0.0, 0.0))
-                    material.set("emissive", socket_color)
-                elif socket_name == "diffuse_roughness":
-                    socket_value = next(
-                        (get_parameter(sk, 2) for sk in shade.children if sk.types == 3), 0.0)
-                    material.set("shinines", socket_value)
-                elif socket_name == "specular":
-                    socket_color = next(
-                        (get_parameter(sk, 2) for sk in shade.children if sk.types == 3), 0.0)
-                    material.set("glossines", socket_color)
-                elif socket_name == "metalness":
-                    socket_color = next(
-                        (get_parameter(sk, 2) for sk in shade.children if sk.types == 3), 0.0)
-                    material.set("metallic", socket_color)
-                elif socket_name == "opacity":
-                    socket_color = next(
-                        (get_parameter(sk, 2) for sk in shade.children if sk.types == 3), 0.0)
-                    material.set("opacity", socket_color)
-                elif socket_name == "specular_IOR":
-                    socket_color = next(
-                        (get_parameter(sk, 2) for sk in shade.children if sk.types == 3), 1.45)
-                    material.set("refraction", socket_color)
-                elif socket_name == "base_color.shader":
-                    mtldata = get_references(shade)
-                    if mtldata:
-                        bitmap = get_texmap(mtldata[0])
-                        if bitmap:
-                            material.set('bitmap', Path(bitmap).name)
-                elif socket_name == "specular_color.shader":
-                    mtldata = get_references(shade)
-                    if mtldata:
-                        specmap = get_texmap(mtldata[0])
-                        if specmap:
-                            material.set('glossmap', Path(specmap).name)
-                elif socket_name == "diffuse_roughness.shader":
-                    mtldata = get_references(shade)
-                    if mtldata:
-                        shinmap = get_texmap(mtldata[0])
-                        if shinmap:
-                            material.set('shinmap', Path(shinmap).name)
-                elif socket_name == "opacity.shader":
-                    mtldata = get_references(shade)
-                    if mtldata:
-                        opacmap = get_texmap(mtldata[0])
-                        if opacmap:
-                            material.set('transmap', Path(opacmap).name)
-                elif socket_name == "normal.shader":
-                    mtldata = get_references(shade)
-                    if mtldata:
-                        normalmap = get_texmap(mtldata[0])
-                        if normalmap:
-                            material.set('normalmap', Path(normalmap).name)
-    except Exception as exc:
-        print("\t'StandardSurface' Error:", exc)
+    if len(arnold) < 2:
+        return None
+    material = Material()
+    colors = {'base_color': 'diffuse', 'specular_color': 'specular', 'emission_color': 'emissive'}
+    values = {
+        'specular_roughness': 'roughness', 'diffuse_roughness': 'diffuse_roughness',
+        'specular': 'glossines', 'metalness': 'metallic', 'opacity': 'opacity',
+        'specular_IOR': 'refraction', 'transmission': 'transmission', 'emission': 'emission_strength',
+    }
+    images = {
+        'base_color': 'bitmap', 'specular_color': 'glossmap', 'specular_roughness': 'shinmap',
+        'diffuse_roughness': 'diffuse_roughness_map', 'opacity': 'transmap', 'normal': 'normalmap',
+        'metalness': 'metalmap', 'transmission': 'transmission_map',
+        'emission_color': 'emission_map', 'emission': 'emission_strength_map',
+    }
+    for shade in get_references(arnold[1]):
+        if shade is None:
+            continue
+        try:
+            name = next((part.data.decode('UTF-16LE', 'ignore').strip('\x00\ufeff')
+                         for part in shade.children if part.types == 1), '')
+            param, separator, output = name.partition('.')
+            if separator and output == 'shader' and param in images:
+                refs = get_references(shade)
+                path = get_texmap(refs[0]) if refs else None
+                if path:
+                    material.set(images[param], path)
+                elif refs:
+                    material.data.setdefault('notes', []).append(f'Unsupported Arnold shader input {param}')
+                continue
+
+            value_chunk = shade.get_first(3) if param in colors or param in values else None
+            if value_chunk and not separator:
+                if param in colors:
+                    material.set(colors[param], get_parameter(value_chunk, 1))
+                else:
+                    material.set(values[param], get_parameter(value_chunk, 2))
+        except (AttributeError, IndexError, TypeError, struct.error) as exc:
+            material.data.setdefault('notes', []).append(f'Cannot read Arnold shader input: {exc}')
+    if material.get('roughness') is None:
+        material.set('roughness', material.get('diffuse_roughness'))
+    if material.get('shinmap') is None:
+        material.set('shinmap', material.get('diffuse_roughness_map'))
     return material
 
 
@@ -1346,8 +1387,7 @@ def get_physical_material(phys):
         def slot_map(key):
             # Each map on its own, so one unreadable map doesn't drop the others.
             try:
-                path = get_bitmap(textures.get(key))
-                return path if isinstance(path, str) and path else None
+                return get_bitmap(textures.get(key))
             except Exception as exc:
                 print("\t'PhysicalMtl' map %d Error:" % key, exc)
                 return None
@@ -1357,14 +1397,22 @@ def get_physical_material(phys):
         normalmap = slot_map(21)
         transmap = slot_map(24)
         material.set('diffuse', get_rgb(colors, 0x02))
-        material.set('metallic', get_value(colors, 0x05))
-        material.set('shinines', 1.0 - get_value(colors, 0x03))
-        material.set('glossines', 1.0 - get_value(colors, 0x04))
-        material.set('opacity', 1.0 - get_value(colors, 0x06))
+        reflectivity = get_value(colors, 0x03)
+        if reflectivity is not None:
+            material.set('glossines', 0.5 * reflectivity)
+        roughness = get_value(colors, 0x04)
+        invert_roughness = get_property(colors, 0x05)
+        if roughness is not None:
+            if invert_roughness and get_long(invert_roughness.data, len(invert_roughness.data) - 4)[0]:
+                roughness = 1.0 - roughness
+            material.set('roughness', roughness)
+        material.set('metallic', get_value(colors, 0x06))
         material.set('specular', get_rgb(colors, 0x0A))
-        material.set('emissive', get_rgb(colors, 0x1F))
-        # The full path, so the map loads from where Max had it; load_image still
-        # looks next to the .max file when it isn't there.
+        material.set('transmission', get_value(colors, 0x1E))
+        material.set('refraction', get_value(colors, 0x21))
+        material.set('emissive', get_rgb(colors, 0x33))
+        material.set('emission_strength', get_value(colors, 0x32))
+        # Prefer the saved path and fall back to the .max directory.
         if (bitmap is not None):
             material.set('bitmap', bitmap)
         if (glossmap is not None):
@@ -1427,20 +1475,20 @@ def get_vray_material(vray):
         material.set('refraction', get_value(parameter, 0x09))
         material.set('opacity', 1.0 - get_value(parameter, 0x1D))
         if (bitmap is not None):
-            material.set('bitmap', Path(bitmap).name)
+                material.set('bitmap', bitmap)
         if (shinmap is not None):
-            material.set('shinmap', Path(shinmap).name)
+                material.set('shinmap', shinmap)
         if (glossmap is not None):
-            material.set('glossmap', Path(glossmap).name)
+                material.set('glossmap', glossmap)
         if (transmap is not None):
-            material.set('transmap', Path(transmap).name)
+                material.set('transmap', transmap)
         if (normal and len(normal) > 0):
             material.set('strength', get_value(parameter, 0x06))
             refs = get_references(normal[0])
             if refs:
                 normalmap = get_bitmap(refs[0])
                 if (normalmap is not None):
-                    material.set('normalmap', Path(normalmap).name)
+                    material.set('normalmap', normalmap)
     except Exception as exc:
         print("\t'VrayMtl' Error:", exc)
     return material
@@ -1465,13 +1513,13 @@ def get_corona_material(mtl):
         material.set('refraction', get_parameter(corona[0x3F], 2))
         material.set('opacity', 1.0 - get_parameter(corona[0x0B], 2))
         if (bitmap is not None):
-            material.set('bitmap', Path(bitmap).name)
+                material.set('bitmap', bitmap)
         if (shinmap is not None):
-            material.set('shinmap', Path(shinmap).name)
+                material.set('shinmap', shinmap)
         if (glossmap is not None):
-            material.set('glossmap', Path(glossmap).name)
+                material.set('glossmap', glossmap)
         if (transmap is not None):
-            material.set('transmap', Path(transmap).name)
+                material.set('transmap', transmap)
         if (normal and len(normal) > 0):
             values = normal[0].children
             refs = get_references(normal[0])
@@ -1479,7 +1527,7 @@ def get_corona_material(mtl):
                 normalmap = get_bitmap(refs[0])
                 material.set('strength', get_parameter(values[0x03], 2))
                 if (normalmap is not None):
-                    material.set('normalmap', Path(normalmap).name)
+                    material.set('normalmap', normalmap)
     except Exception as exc:
         print("\t'CoronaMtl' Error:", exc)
     return material
@@ -1502,13 +1550,13 @@ def get_skinhair_material(mtl):
         material.set('refraction', get_parameter(corona[0x0B], 2))
         material.set('opacity', 1.0 - get_parameter(corona[0x15], 2))
         if (bitmap is not None):
-            material.set('bitmap', Path(bitmap).name)
+                material.set('bitmap', bitmap)
         if (shinmap is not None):
-            material.set('shinmap', Path(shinmap).name)
+                material.set('shinmap', shinmap)
         if (glossmap is not None):
-            material.set('glossmap', Path(glossmap).name)
+                material.set('glossmap', glossmap)
         if (transmap is not None):
-            material.set('transmap', Path(transmap).name)
+                material.set('transmap', transmap)
         if (normal and len(normal) > 0):
             values = normal[0].children
             refs = get_references(normal[0])
@@ -1516,7 +1564,7 @@ def get_skinhair_material(mtl):
                 normalmap = get_bitmap(refs[0])
                 material.set('strength', get_parameter(values[0x03], 2))
                 if (normalmap is not None):
-                    material.set('normalmap', Path(normalmap).name)
+                    material.set('normalmap', normalmap)
     except Exception as exc:
         print("\t'CoronaSkinMtl' Error:", exc)
     return material
@@ -1529,7 +1577,7 @@ def get_corophysical_material(mtl):
         parameter = get_reference(mtl[0])
         ambient = get_references(parameter.get(0))
         color = get_references(parameter.get(2))
-        bitmap = get_bitmap(ambient[0])
+        bitmap = get_bitmap(ambient[0]) if ambient else None
         if bitmap is None:
             bitmap = get_bitmap(parameter.get(0))
         shinmap = get_bitmap(parameter.get(18))
@@ -1543,11 +1591,11 @@ def get_corophysical_material(mtl):
         material.set('refraction', get_parameter(corona[0x1B], 2))
         material.set('opacity', get_parameter(corona[0x36], 2))
         if (bitmap is not None):
-            material.set('bitmap', Path(bitmap).name)
+            material.set('bitmap', bitmap)
         if (shinmap is not None):
-            material.set('shinmap', Path(shinmap).name)
+            material.set('shinmap', shinmap)
         if (specmap is not None):
-            material.set('glossmap', Path(specmap).name)
+            material.set('glossmap', specmap)
         if (normal and len(normal) > 0):
             values = normal[0].children
             material.set('strength', get_parameter(values[0x03], 2))
@@ -1555,7 +1603,7 @@ def get_corophysical_material(mtl):
             if refs:
                 normalmap = get_bitmap(refs[0])
                 if (normalmap is not None):
-                    material.set('normalmap', Path(normalmap).name)
+                    material.set('normalmap', normalmap)
     except Exception as exc:
         print("\t'CoronaPhysicalMtl' Error:", exc)
     return material
@@ -1582,7 +1630,7 @@ def get_legacy_material(mtl):
                 if texchunk:
                     namechunk = texchunk.get_first(0x1230)
                     if namechunk:
-                        material.set('bitmap', Path(namechunk.data).name)
+                        material.set('bitmap', namechunk.data)
     except:
         pass
     return material
@@ -1599,9 +1647,8 @@ def get_arch_material(ad):
     return material
 
 
-def adjust_material(filename, search, obj, mat):
+def parse_material(mat):
     material = mtl_id = mtl_name = None
-    dirname = os.path.dirname(filename)
     if (mat is not None):
         uid = get_guid(mat)
         if (uid == 0x0002):  # Standard
@@ -1623,7 +1670,8 @@ def adjust_material(filename, search, obj, mat):
             material = get_corona_material(refs)
         elif (uid == PHYS_MTL):  # PhysicalMtl
             id_chunk = mat.get_first(0x100)
-            mtl_name = id_chunk.get_first(0x4001).data
+            name_chunk = id_chunk.get_first(0x4001) if id_chunk else None
+            mtl_name = name_chunk.data if name_chunk else None
             refs = get_references(mat)
             material = get_physical_material(refs)
         elif (uid == RAYT_MTL):  # RaytraceMtl
@@ -1643,85 +1691,361 @@ def adjust_material(filename, search, obj, mat):
             refs = get_references(mat)
             mtl_id = mat.get_first(0x0FA0)
             material = get_corophysical_material(refs)
-        elif (uid == LAYER_MTL):  # CoronaLayeredMtl
-            refs = get_references(mat)
-            layers = get_reference(refs[0])
-            mtl_id = mat.get_first(0x0FA0)
-            for layer in layers.values():
-                material = adjust_material(filename, search, obj, layer)
-        elif (uid in {SHEL_MTL, VTWO_MTL}):  # VRay2SidedMtl
-            sides = get_references(mat)
-            for side in sides:
-                material = adjust_material(filename, search, obj, side)
         elif (uid == ARCH_MTL):  # Arch
             mtl_name = get_material_name(mat)
             refs = get_references(mat)
             material = get_arch_material(refs[0])
-        elif (uid == 0x0200):  # Multi/Sub-Object
-            refs = get_references(mat)
-            if not refs:
-                rf = get_reference(mat)
-                refs = list(rf.values())
-            for ref in refs:
-                if (ref is not None):
-                    material = adjust_material(filename, search, obj, ref)
-        if (obj is not None) and (material is not None):
-            if mtl_name is None:
-                matname = mtl_id.children[0].data if mtl_id else get_cls_name(mat)
+    if not mtl_name and mtl_id and mtl_id.children:
+        mtl_name = mtl_id.children[0].data
+    return material, mtl_name or get_material_name(mat) or get_cls_name(mat)
+
+
+_imported_materials = {}
+_texture_paths = {}
+_texture_trees = {}
+_texture_image_variants = {}
+
+
+def reset_material_import():
+    _imported_materials.clear()
+    _texture_paths.clear()
+    _texture_trees.clear()
+    _texture_image_variants.clear()
+
+
+def texture_matches(paths, name, tile_pattern):
+    if tile_pattern is None:
+        return {path for path in paths if path.name.casefold() == name.casefold() and path.is_file()}
+    groups = set()
+    for path in paths:
+        match = tile_pattern.fullmatch(path.name)
+        if match and 1001 <= int(match[1]) <= 2000 and path.is_file():
+            start, end = match.span(1)
+            groups.add(path.with_name(f'{path.name[:start]}<UDIM>{path.name[end:]}'))
+    return groups
+
+
+def find_texture(filename, texname, search):
+    directory = Path(filename).absolute().parent
+    texpath = Path(texname.replace('\\', '/'))
+    key = directory, str(texpath), search
+    if key in _texture_paths:
+        return _texture_paths[key]
+
+    absolute = texpath.is_absolute()
+    windows_absolute = bool(re.match(r'^[A-Za-z]:[/\\]', texname))
+    candidates = []
+    if absolute:
+        candidates.append(texpath)
+    elif not windows_absolute:
+        candidates.append(directory / texpath)
+    candidates.append(directory / texpath.name)
+    candidates = tuple(dict.fromkeys(candidates))
+    tile_pattern = None
+    if texpath.name.count('<UDIM>') == 1:
+        expression = re.escape(texpath.name).replace(re.escape('<UDIM>'), r'([0-9]{4})')
+        tile_pattern = re.compile(expression, re.IGNORECASE)
+    match_label = 'tile sets' if tile_pattern else 'files'
+
+    for candidate in candidates:
+        if tile_pattern is None and candidate.is_file():
+            result = (candidate, None)
+            break
+    else:
+        for candidate in candidates:
+            if not candidate.parent.is_dir():
+                continue
+            matches = texture_matches(candidate.parent.iterdir(), candidate.name, tile_pattern)
+            if len(matches) == 1:
+                result = (next(iter(matches)), None)
+                _texture_paths[key] = result
+                return result
+            if len(matches) > 1:
+                result = (None, f'Ambiguous texture {texname!r}: {len(matches)} matching {match_label}')
+                _texture_paths[key] = result
+                return result
+        if search and directory not in _texture_trees:
+            index = {}
+            for folder, _, names in os.walk(directory):
+                for name in names:
+                    index.setdefault(name.casefold(), []).append(Path(folder) / name)
+            _texture_trees[directory] = index
+        matches = set()
+        if search:
+            index = _texture_trees[directory]
+            if tile_pattern is None:
+                matches = set(index.get(texpath.name.casefold(), ()))
             else:
-                matname = mtl_name
-            # Make material name unique by appending bitmap name if available
-            # This prevents multiple different materials with the same name from being treated as one
-            texname = material.get('bitmap', None)
-            if texname is not None:
-                matname = f"{matname}_{Path(texname).stem}"
-            objMaterial = bpy.data.materials.get(matname)
-            if objMaterial is None:
-                objMaterial = bpy.data.materials.new(matname)
-            obj.data.materials.append(objMaterial)
-            shader = PrincipledBSDFWrapper(objMaterial, is_readonly=False)
-            shader.base_color = objMaterial.diffuse_color[:3] = material.get('diffuse', (0.8, 0.8, 0.8))
-            shader.specular_tint = objMaterial.specular_color[:3] = material.get('specular', (1, 1, 1))
-            shader.specular = objMaterial.specular_intensity = material.get('glossines', 0.5)
-            shader.roughness = objMaterial.roughness = 1.0 - material.get('shinines', 0.6)
-            shader.alpha = objMaterial.diffuse_color[3] = material.get('opacity', 1.0)
-            shader.metallic = objMaterial.metallic = material.get('metallic', 0.0)
-            shader.emission_color = material.get('emissive', (0.0, 0.0, 0.0))
-            shader.ior = material.get('refraction', 1.45)
-            texname = material.get('bitmap', None)
-            shinmap = material.get('shinmap', None)
-            glossmap = material.get('glossmap', None)
-            transmap = material.get('transmap', None)
-            normalmap = material.get('normalmap', None)
-            if (texname is not None):
-                image = load_image(str(texname), dirname, place_holder=False, recursive=search, check_existing=True)
-                if (image is not None):
-                    if image.depth in {32, 16}:
-                        image.alpha_mode = 'CHANNEL_PACKED'
-                    shader.base_color_texture.image = image
-            if (shinmap is not None):
-                image = load_image(str(shinmap), dirname, place_holder=False, recursive=search, check_existing=True)
-                if (image is not None):
-                    shader.roughness_texture.image = image
-            if (glossmap is not None):
-                image = load_image(str(glossmap), dirname, place_holder=False, recursive=search, check_existing=True)
-                if (image is not None):
-                    shader.specular_tint_texture.image = image
-            if (normalmap is not None):
-                shader.normalmap_strength = material.get('strength', 0.8)
-                image = load_image(str(normalmap), dirname, place_holder=False, recursive=search, check_existing=True)
-                if (image is not None):
-                    shader.normalmap_texture.image = image
-            if (transmap is not None):
-                if (transmap == texname and shader.node_principled_bsdf.inputs[0].is_linked):
-                    imgwrap = shader.base_color_texture.node_image
-                    shader.material.node_tree.links.new(imgwrap.outputs[1], shader.node_principled_bsdf.inputs[4])
-                else:
-                    image = load_image(str(transmap), dirname, place_holder=False, recursive=search, check_existing=True)
-                    if (image is not None):
-                        shader.alpha_texture.image = image
-            if (transmap or shader.node_principled_bsdf.inputs[4].default_value < 1.0):
-                shader.material.blend_method = 'HASHED'
+                tiles = (path for name, paths in index.items() if tile_pattern.fullmatch(name) for path in paths)
+                matches = texture_matches(tiles, texpath.name, tile_pattern)
+        if len(matches) == 1:
+            result = (next(iter(matches)), None)
+        elif matches:
+            result = (None, f'Ambiguous texture {texname!r}: {len(matches)} matching {match_label}')
+        else:
+            result = (None, f'Texture not found: {texname!r}')
+    _texture_paths[key] = result
+    return result
+
+
+def load_material_image(filename, search, texname, notes):
+    if isinstance(texname, BitmapTexture):
+        notes.extend(f'{texname.path!r}: {note}' for note in texname.notes)
+        texname = texname.path
+    if not isinstance(texname, str) or not texname:
+        return None
+    try:
+        path, note = find_texture(filename, texname, search)
+        if path is not None:
+            image = bpy.data.images.load(str(path), check_existing=True)
+            if '<UDIM>' in path.name and image.source != 'TILED':
+                image.source = 'TILED'
+                image.reload()
+                # Blender initializes a token path using tile 1001. If it is
+                # absent, get the input colorspace from the first saved tile.
+                first_tile = min((tile.number for tile in image.tiles), default=1001)
+                if first_tile != 1001:
+                    first_path = path.with_name(path.name.replace('<UDIM>', str(first_tile)))
+                    sample = bpy.data.images.load(str(first_path), check_existing=False)
+                    try:
+                        image.colorspace_settings.name = sample.colorspace_settings.name
+                    finally:
+                        bpy.data.images.remove(sample)
+            return image
+    except (OSError, ValueError, RuntimeError) as exc:
+        note = f'Cannot open texture {texname!r}: {exc}'
+    notes.append(note)
+    return None
+
+
+def uv_map_name(channel):
+    return "UVMap" if channel == 1 else f"UVMap_{channel}"
+
+
+def apply_bitmap_placement(texture, source):
+    if not isinstance(source, BitmapTexture):
+        return
+    target = texture.node_image
+    if source.scale is not None:
+        target = texture.node_mapping
+        target.vector_type = 'POINT'
+        texture.scale = (*source.scale, 1.0)
+    if source.channel != 1:
+        # Named attributes also read the corner vector used for UV sets beyond Blender's UV-layer limit.
+        name = uv_map_name(source.channel)
+        tree = target.id_data
+        node = next((n for n in tree.nodes if n.type == 'ATTRIBUTE' and n.attribute_name == name), None)
+        if node is None:
+            node = tree.nodes.new('ShaderNodeAttribute')
+            node.attribute_name = name
+            node.location = (target.location.x - node.width - 60, target.location.y)
+        tree.links.new(node.outputs['Vector'], target.inputs['Vector'])
+
+
+def image_for_texture(image, texture):
+    # Blender's texture wrapper may change an unused Image's colorspace in
+    # place. Keep the file colorspace if another slot later uses it as color.
+    colorspace = image.colorspace_settings
+    name = texture.colorspace_name
+    is_data = texture.colorspace_is_data
+    if (name is ... or name == colorspace.name) and (is_data is ... or is_data == colorspace.is_data):
+        return image
+    key = image, name, is_data
+    variant = _texture_image_variants.get(key)
+    if variant is None:
+        variant = image.copy()
+        if is_data is not ...:
+            variant.colorspace_settings.is_data = is_data
+        if name is not ...:
+            variant.colorspace_settings.name = name
+        _texture_image_variants[key] = variant
+    return variant
+
+
+def apply_material(shader, values, filename, search, notes):
+    material = shader.material
+    shader.base_color = material.diffuse_color[:3] = values.get('diffuse', (0.8, 0.8, 0.8))
+    shader.specular_tint = material.specular_color[:3] = values.get('specular', (1.0, 1.0, 1.0))
+    shader.specular = material.specular_intensity = values.get('glossines', 0.5)
+    shader.roughness = material.roughness = values.get('roughness', 1.0 - values.get('shinines', 0.6))
+    shader.alpha = material.diffuse_color[3] = values.get('opacity', 1.0)
+    shader.metallic = material.metallic = values.get('metallic', 0.0)
+    shader.emission_color = values.get('emissive', (0.0, 0.0, 0.0))
+    emission_strength = values.get('emission_strength')
+    if emission_strength is not None:
+        shader.emission_strength = emission_strength
+    shader.ior = values.get('refraction', 1.45)
+    shader.transmission = values.get('transmission', 0.0)
+
+    texture_slots = (
+        ('bitmap', 'base_color_texture'), ('shinmap', 'roughness_texture'),
+        ('glossmap', 'specular_tint_texture'), ('metalmap', 'metallic_texture'),
+        ('normalmap', 'normalmap_texture'), ('emission_map', 'emission_color_texture'),
+        ('emission_strength_map', 'emission_strength_texture'), ('transmission_map', 'transmission_texture'),
+    )
+    images = {}
+    for key, output in texture_slots:
+        source = values.get(key)
+        image = load_material_image(filename, search, source, notes)
+        if image is not None:
+            if key == 'normalmap':
+                shader.normalmap_strength = values.get('strength', 0.8)
+            texture = getattr(shader, output)
+            texture.image = image_for_texture(image, texture)
+            apply_bitmap_placement(texture, source)
+            if key == 'normalmap' and isinstance(source, BitmapTexture) and source.channel != 1:
+                shader.node_normalmap.uv_map = uv_map_name(source.channel)
+            images[key] = image
+
+    opacity_source = values.get('transmap')
+    alpha = load_material_image(filename, search, opacity_source, notes)
+    if alpha is not None:
+        embedded_alpha = alpha == images.get('bitmap') and alpha.channels in {2, 4} and alpha.depth not in {8, 24}
+        color_source = values.get('bitmap')
+        same_placement = (getattr(opacity_source, 'scale', None) == getattr(color_source, 'scale', None)
+                          and getattr(opacity_source, 'channel', 1) == getattr(color_source, 'channel', 1))
+        if embedded_alpha and same_placement:
+            output = shader.base_color_texture.node_image.outputs['Alpha']
+        else:
+            alpha_texture = shader.alpha_texture
+            alpha_texture.image = image_for_texture(alpha, alpha_texture)
+            apply_bitmap_placement(alpha_texture, opacity_source)
+            output = alpha_texture.node_image.outputs['Alpha' if embedded_alpha else 'Color']
+        material.node_tree.links.new(output, shader.node_principled_bsdf.inputs['Alpha'])
+    if alpha is not None or shader.alpha < 1.0:
+        if hasattr(material, 'surface_render_method'):
+            material.surface_render_method = 'DITHERED'
+        elif hasattr(material, 'blend_method'):
+            material.blend_method = 'HASHED'
+
+
+def create_imported_material(filename, search, mat):
+    if mat in _imported_materials:
+        return _imported_materials[mat]
+
+    source_type = get_cls_name(mat)
+    notes = []
+    try:
+        values, name = parse_material(mat)
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, struct.error) as exc:
+        values, name = None, source_type
+        notes.append(f'Cannot read material {source_type}: {exc}')
+    if values is not None:
+        notes.extend(values.get('notes', []))
+        texname = values.get('bitmap')
+        if isinstance(texname, BitmapTexture):
+            texname = texname.path
+        if isinstance(texname, str):
+            texture_stem = Path(texname.replace('\\', '/')).stem
+            name = f'{name}_{texture_stem}'
+    material = bpy.data.materials.new(str(name))
+    material['max_material_class'] = source_type
+    if values is None:
+        notes.append(f'Placeholder for material {source_type}')
+    else:
+        try:
+            apply_material(PrincipledBSDFWrapper(material, is_readonly=False), values, filename, search, notes)
+        except (AttributeError, TypeError, ValueError, RuntimeError) as exc:
+            notes.append(f'Partial conversion for material {source_type}: {exc}')
+    if notes:
+        material['max_import_note'] = '\n'.join(dict.fromkeys(notes))
+    _imported_materials[mat] = material
+    return material
+
+
+def material_slot_references(mat):
+    # Indexed records can leave gaps, while ordered records carry implicit slots.
+    refs = get_reference(mat) or dict(enumerate(get_references(mat)))
+    return {index: ref for index, ref in refs.items()
+            if ref is None or get_super_id(ref) in {0, 0x0C00}}
+
+
+def multimaterial_slot_references(mat):
+    refs = get_reference(mat) or dict(enumerate(get_references(mat)))
+    parameters = refs.get(0)
+    if get_guid(parameters) != 0x82:  # ParamBlock2
+        return material_slot_references(mat)
+
+    # ParamBlock2 occupies reference 0. Parameter 3 pairs zero-based mesh
+    # material IDs with sub-material references 1, 2, ...
+    slots = {index - 1: ref for index, ref in refs.items()
+             if index > 0 and (ref is None or get_super_id(ref) in {0, 0x0C00})}
+    for parameter in parameters.children:
+        data = parameter.data
+        if parameter.types not in {0x000E, 0x100E} or not isinstance(data, bytes):
+            continue
+        if len(data) < 19 or data[:15] != bytes.fromhex('03 00 01 08 00 00 00 10 80 00 00 00 00 00 00'):
+            continue
+        count = get_long(data, 15)[0]
+        if len(data) != 19 + 5 * count or any(tag != 0x40 for tag in data[19::5]):
+            continue
+        ids = [get_long(data, offset)[0] for offset in range(20, len(data), 5)]
+        if any(material_id > 0xFFFF for material_id in ids):
+            continue
+        resolved = {}
+        for index, material_id in enumerate(ids):
+            resolved.setdefault(material_id, slots.get(index))
+        return resolved
+    return slots
+
+
+def add_material_slots(filename, search, materials, mat, notes, active):
+    if mat is None or mat in active:
+        return {}
+    uid = get_guid(mat)
+    if uid not in {0x0200, LAYER_MTL, SHEL_MTL, VTWO_MTL}:
+        index = len(materials)
+        materials.append(create_imported_material(filename, search, mat))
+        return {0: index}
+
+    if uid == LAYER_MTL:
+        refs = get_references(mat)
+        slots = material_slot_references(refs[0]) if refs and refs[0] else {}
+    elif uid == 0x0200:
+        slots = multimaterial_slot_references(mat)
+    else:
+        slots = material_slot_references(mat)
+    if uid != 0x0200:
+        notes.append(f'Imported sub-materials of {get_cls_name(mat)} without their blending settings')
+
+    result = {}
+    if slots:
+        active.add(mat)
+        try:
+            for material_id, submaterial in slots.items():
+                entries = add_material_slots(filename, search, materials, submaterial, notes, active)
+                if entries:
+                    result[material_id] = next(iter(entries.values()))
+        finally:
+            active.remove(mat)
+    if not result:
+        index = len(materials)
+        materials.append(create_imported_material(filename, search, mat))
+        result[0] = index
+    return result
+
+
+def adjust_material(filename, search, obj, mat, *, face_ids=()):
+    if obj is None or mat is None:
+        return {}
+
+    notes = []
+    materials = obj.data.materials
+    result = add_material_slots(filename, search, materials, mat, notes, set())
+    if get_guid(mat) == 0x0200:
+        unresolved = sorted(set(face_ids).difference(result))
+        if unresolved:
+            placeholder = bpy.data.materials.new(f'{get_cls_name(mat)} - missing sub-material')
+            slot = len(materials)
+            materials.append(placeholder)
+            result.update(dict.fromkeys(unresolved, slot))
+            notes.append(f'No sub-material reference for face IDs: {", ".join(map(str, unresolved))}')
+    if notes:
+        current = obj.get('max_import_note')
+        if current:
+            notes.insert(0, current)
+        obj['max_import_note'] = '\n'.join(dict.fromkeys(notes))
+    return result
 
 
 def get_bezier_floats(pos):
@@ -1804,14 +2128,6 @@ def create_matrix(prc):
         rot = get_rotation(get_references(prc)[1])
         scl = get_scale(get_references(prc)[2])
         mtx = mathutils.Matrix.LocRotScale(pos, rot, scl)
-    elif (uid == 0x9154):  # BipSlave Control
-        biped = get_references(prc)[-1]
-        if biped and (get_guid(biped) == BIPED_ANIM):
-            ref = get_references(biped)
-            scl = get_scale(get_references(ref[1])[0])
-            rot = get_rotation(get_references(ref[2])[0])
-            pos = get_position(get_references(ref[3])[0])
-            mtx = mathutils.Matrix.LocRotScale(pos, rot, scl)
     return mtx
 
 
@@ -1837,339 +2153,445 @@ def adjust_matrix(obj, node):
     return mtx
 
 
-def draw_shape(name, mesh, faces):
-    data = []
-    loopstart = []
-    looplines = loop = 0
-    nb_faces = len(faces)
-    for fid in range(nb_faces):
-        polyface = faces[fid]
-        looplines += len(polyface)
+def draw_shape(name, mesh):
+    vertices = list(zip(mesh.verts[::3], mesh.verts[1::3], mesh.verts[2::3]))
+    invalid_vertices = {i for i, vertex in enumerate(vertices) if not all(map(math.isfinite, vertex))}
+    for index in invalid_vertices:
+        vertices[index] = (0.0, 0.0, 0.0)
+    if invalid_vertices:
+        mesh.notes.append(f"Replaced {len(invalid_vertices)} non-finite vertex coordinates")
+
+    seen = set()
+    source_indices = []
+    faces = []
+    for index, face in enumerate(mesh.faces):
+        key = frozenset(face)
+        if (len(face) < 3 or len(key) != len(face) or key in seen
+                or any(v < 0 or v >= len(vertices) or v in invalid_vertices for v in face)):
+            continue
+        seen.add(key)
+        source_indices.append(index)
+        faces.append(face)
+    if len(faces) != len(mesh.faces):
+        mesh.notes.append(f"Skipped {len(mesh.faces) - len(faces)} invalid or duplicate faces")
+
+    loose_edges = []
+    if mesh.edge_records is not None:
+        edges = {tuple(sorted((a, b))) for face in faces for a, b in zip(face, (*face[1:], face[0]))}
+        for flags, a, b in struct.iter_unpack("<III", mesh.edge_records):
+            if flags & 2 or a == b or max(a, b) >= len(vertices) or a in invalid_vertices or b in invalid_vertices:
+                continue
+            edge = (min(a, b), max(a, b))
+            if edge not in edges:
+                loose_edges.append(edge)
+                edges.add(edge)
+
     shape = bpy.data.meshes.new(name)
-    shape.vertices.add(len(mesh.verts) // 3)
-    shape.loops.add(looplines)
-    shape.polygons.add(nb_faces)
-    shape.vertices.foreach_set("co", mesh.verts)
-    for vtx in faces:
-        loopstart.append(loop)
-        data.extend(vtx)
-        loop += len(vtx)
-    shape.polygons.foreach_set("loop_start", loopstart)
-    shape.loops.foreach_set("vertex_index", data)
-    return shape
+    shape.from_pydata(vertices, loose_edges, faces)
+    return shape, source_indices
 
 
-def draw_map(shape, uvmap, uvcoords, uvwids):
-    uvlayer = shape.uv_layers.new(do_init=True)
-    if (uvlayer):
-        if (uvmap > 0):
-            uvlayer.name = 'UVMap_%d' % uvmap
-        coords = [co for i, co in enumerate(uvcoords) if i % 3 in (0, 1)]
-        uvcord = list(zip(coords[0::2], coords[1::2]))
-        uvloops = tuple(uv for uvws in uvwids for uvid in uvws for uv in uvcord[uvid])
-        try:
-            shape.uv_layers.active.data.foreach_set("uv", uvloops)
-        except Exception as exc:
-            print('\tArrayLengthMismatchError: %s' % exc)
-    return shape
+def draw_map(shape, mesh, channel, source_indices):
+    if channel < -2:
+        mesh.notes.append(f"Unsupported hidden map channel {channel}")
+        return
+    coordinates, faces = mesh.maps[channel]
+    vertex_count = len(coordinates) // 3
+    if len(faces) != len(mesh.faces) or len(coordinates) % 3:
+        mesh.notes.append(f"Map channel {channel} does not match the mesh topology")
+        return
+    values = []
+    w_values = []
+    for face_index in source_indices:
+        indices = faces[face_index]
+        if len(indices) != len(mesh.faces[face_index]) or any(i < 0 or i >= vertex_count for i in indices):
+            mesh.notes.append(f"Map channel {channel} has invalid face corners")
+            return
+        for index in indices:
+            u, v, w = coordinates[index * 3:index * 3 + 3]
+            if channel == -2:  # MAP_ALPHA stores a scalar in the first color component.
+                values.append(u)
+            elif channel <= 0:
+                values.extend((u, v, w, 1.0))
+            else:
+                values.extend((u, v))
+                w_values.append(w)
+    if not values:
+        return
+    if not all(map(math.isfinite, values)):
+        mesh.notes.append(f"Map channel {channel} has non-finite coordinates")
+        return
+    if channel == -2:
+        layer = shape.attributes.new(name="max_vertex_alpha", type='FLOAT', domain='CORNER')
+        layer.data.foreach_set("value", values)
+    elif channel <= 0:
+        if channel == 0:
+            alpha = shape.attributes.get("max_vertex_alpha")
+            if alpha is not None:
+                components = array.array('f', [0]) * len(alpha.data)
+                alpha.data.foreach_get("value", components)
+                values[3::4] = components
+        name = "Color" if channel == 0 else "Illumination"
+        layer = shape.color_attributes.new(name=name, type='FLOAT_COLOR', domain='CORNER')
+        layer.data.foreach_set("color", values)
+        if channel == 0:
+            shape.color_attributes.active_color = layer
+            shape.color_attributes.render_color_index = shape.color_attributes.find(name)
+    else:
+        name = uv_map_name(channel)
+        if not all(map(math.isfinite, w_values)):
+            mesh.notes.append(f"Map channel {channel} has non-finite W coordinates; replaced those values with zero")
+            w_values = [w if math.isfinite(w) else 0.0 for w in w_values]
+        layer = shape.uv_layers.new(name=name, do_init=False)
+        if layer is None:  # Blender limits the number of native UV maps.
+            layer = shape.attributes.new(name=name, type='FLOAT_VECTOR', domain='CORNER')
+            vectors = [0.0] * (3 * len(w_values))
+            vectors[::3], vectors[1::3], vectors[2::3] = values[::2], values[1::2], w_values
+            layer.data.foreach_set("vector", vectors)
+            mesh.notes.append(f"Map channel {channel} stored as a corner vector attribute (UV layer limit)")
+        else:
+            layer.uv.foreach_set("vector", values)
+            if any(w_values):
+                w_layer = shape.attributes.new(name=name + "_W", type='FLOAT', domain='CORNER')
+                w_layer.data.foreach_set("value", w_values)
+
+
+def draw_smoothing(shape, masks):
+    # Blender face integer attributes are signed; the stored bits remain the Max mask.
+    signed_masks = [mask if mask < 0x80000000 else mask - 0x100000000 for mask in masks]
+    attribute = shape.attributes.new(name="max_smoothing_group", type='INT', domain='FACE')
+    attribute.data.foreach_set("value", signed_masks)
+    shape.polygons.foreach_set("use_smooth", [bool(mask) for mask in masks])
+    edge_users = [0] * len(shape.edges)
+    edge_masks = [0xFFFFFFFF] * len(shape.edges)
+    for polygon, mask in zip(shape.polygons, masks):
+        for loop_index in polygon.loop_indices:
+            edge_index = shape.loops[loop_index].edge_index
+            edge_users[edge_index] += 1
+            edge_masks[edge_index] &= mask
+    sharp = [count > 1 and not mask for count, mask in zip(edge_users, edge_masks)]
+    if any(sharp):
+        shape.edges.foreach_set("use_edge_sharp", sharp)
 
 
 def create_shape(context, settings, node, mesh, mat):
-    meshname = ""
     filename, obtypes, search = settings
-    name = node.get_first(0x0962)
-    if name is not None:
-        meshname = name.data
-    meshobject = draw_shape(meshname, mesh, mesh.faces)
-    if ('UV' in obtypes and mesh.maps):
-        for idx, uvm in enumerate(mesh.maps[:len(mesh.cords)]):
-            meshobject = draw_map(meshobject, idx, mesh.cords[idx], mesh.uvids[idx])
-    meshobject.validate()
-    meshobject.update()
-    obj = bpy.data.objects.new(meshname, meshobject)
+    name = get_node_name(node)
+    shape, source_indices = draw_shape(name, mesh)
+    if len(source_indices) != len(mesh.faces):
+        # Keep source face numbers until saved per-corner normals have been applied.
+        shape["_max_import_face_map"] = [len(mesh.faces), *source_indices]
+    for channel in sorted(mesh.maps):
+        if channel <= 0 or 'UV' in obtypes:
+            draw_map(shape, mesh, channel, source_indices)
+    if mesh.smoothing and source_indices:
+        draw_smoothing(shape, [mesh.smoothing[index] for index in source_indices])
+
+    obj = bpy.data.objects.new(name, shape)
     context.view_layer.active_layer_collection.collection.objects.link(obj)
-    if ('MATERIAL' in obtypes):
-        adjust_material(filename, search, obj, mat)
-        if (len(mesh.mats) > 0):
-            try:
-                obj.data.polygons.foreach_set("material_index", mesh.mats)
-            except Exception as exc:
-                print('\tArrayLengthMismatchError: %s' % exc)
-    object_list.append(obj)
-    return object_list
+    material_ids = [mesh.mats[index] for index in source_indices] if mesh.mats else []
+    if material_ids:
+        attribute = shape.attributes.new(name="max_material_id", type='INT', domain='FACE')
+        attribute.data.foreach_set("value", material_ids)
+    if 'MATERIAL' in obtypes:
+        slots = adjust_material(filename, search, obj, mat, face_ids=material_ids)
+        if material_ids and slots:
+            shape.polygons.foreach_set("material_index", [slots.get(mid, 0) for mid in material_ids])
+    if mesh.notes:
+        obj["max_import_note"] = "\n".join(filter(None, [obj.get("max_import_note"), *mesh.notes]))
+    shape.update()
+    return [obj]
 
 
-def create_dummy_object(context, node, uid):
+def create_dummy_object(context, node, point_source=None):
     dummy = bpy.data.objects.new(get_node_name(node), None)
-    dummy.empty_display_type = 'SINGLE_ARROW' if uid == BIPED_OBJ else 'PLAIN_AXES'
+    dummy.empty_display_type = 'PLAIN_AXES'
+    if point_source is not None:
+        parameters = get_primitive_parameters(point_source)
+        size = get_primitive_float(parameters, 0)
+        if size > 0:
+            dummy.empty_display_size = size
     context.view_layer.active_layer_collection.collection.objects.link(dummy)
     return dummy
 
 
 def create_editable_poly(context, settings, node, msh, mat):
     polychunk = msh.get_first(0x08FE)
-    created = []
-    if (polychunk):
-        mesh = Mesh3d()
+    if polychunk is None:
+        return []
+    mesh = Mesh3d()
+    vertex_chunk = polychunk.get_first(0x0100)
+    if vertex_chunk is None:
+        return []
+    mesh.verts = calc_point(vertex_chunk.data)
+    edge_chunk = polychunk.get_first(0x010A)
+    if edge_chunk is not None:
+        data = edge_chunk.data
+        if isinstance(data, bytes) and len(data) >= 4 and len(data) == 4 + i32(data) * 12:
+            # MNMesh serializes count, then (flags, vertex A, vertex B) for each edge.
+            mesh.edge_records = memoryview(data)[4:]
+        else:
+            mesh.notes.append("Unrecognized Editable Poly edge layout; used the polygon boundaries")
+
+    face_chunk = polychunk.get_first(0x011A)
+    if face_chunk is not None:
+        mesh.faces, mesh.mats, mesh.smoothing = get_poly_faces(face_chunk)
+    if not mesh.faces:
         for child in polychunk.children:
-            if isinstance(child.data, tuple):
-                created = create_shape(context, settings, node, mesh, mat)
-            elif (child.types == 0x0100):
-                mesh.verts = calc_point(child.data)
-            elif (child.types == 0x0108):
-                mesh.polys = get_poly_loops(child)
-            elif (child.types == 0x010A):
-                mesh.tris = get_tri_data(child)
-            elif (child.types == 0x011A):
-                mesh.points = calc_point_3d(child)
-            elif (child.types == 0x0118):
-                face, matid = get_face_chunks(child) 
+            if child.types == 0x0118:
+                face, material = get_face_chunks(child)
                 mesh.faces.append(face)
-                mesh.mats.append(matid)
-            elif (child.types == 0x0124):
-                mesh.maps.append(get_long(child.data, 0)[0])
-            elif (child.types == 0x0128):
-                mesh.cords.append(calc_point_float(child.data))
-            elif (child.types == 0x012B):
-                mesh.uvids.append(get_poly_data(child))
-            elif (child.types == 0x0310):
-                mesh.polys = get_poly_data(child)
-        if (mesh.points is not None):
-            mesh.set(mesh.points)
-            created += create_shape(context, settings, node, mesh, mat)
-        elif (mesh.faces is not None):
-            created += create_shape(context, settings, node, mesh, mat)
-        elif (mesh.tris is not None) and 'UV' not in obtypes:
-            created += create_shape(context, settings, node, mesh, mat)
-    return created
+                mesh.mats.append(material)
+    if not mesh.faces:
+        legacy_faces = polychunk.get_first(0x0108)
+        if legacy_faces is not None:
+            mesh.faces, mesh.mats = get_poly_loops(legacy_faces)
+        else:
+            indexed_faces = polychunk.get_first(0x0310)
+            if indexed_faces is not None:
+                mesh.faces = get_poly_data(indexed_faces)
+    read_mesh_maps(mesh, polychunk.children, {0x0124}, 0x0128, 0x012B,
+                   calc_point_float, get_poly_data)
+    return create_shape(context, settings, node, mesh, mat)
 
 
 def create_editable_mesh(context, settings, node, msh, mat):
     meshchunk = msh.get_first(0x08FE)
-    created = []
-    if (meshchunk):
-        editmesh = Mesh3d()
-        cnt = 0x0916 if (get_guid(msh) == 0x019) else 0x2394
-        uvm = 0x0918 if (get_guid(msh) == 0x019) else 0x2396 
-        vertex_chunk = meshchunk.get_first(0x0914)
-        faceid_chunk = meshchunk.get_first(0x0912)
-        if (vertex_chunk and faceid_chunk):
-            editmesh.verts = get_point_array(vertex_chunk.data)
-            editmesh.faces, editmesh.mats = get_mesh_polys(faceid_chunk.data)
-            for chunk in meshchunk.children:
-                if (chunk.types in {0x0924, 0x0959}):
-                    editmesh.maps.append(get_long(chunk.data, 0)[0])
-                elif (chunk.types == cnt):
-                    editmesh.cords.append(get_point_array(chunk.data))
-                elif (chunk.types == uvm):
-                    editmesh.uvids.append(get_uvw_coords(chunk))
-            created += create_shape(context, settings, node, editmesh, mat)
-    return created
+    if meshchunk is None:
+        return []
+    vertex_chunk = meshchunk.get_first(0x0914)
+    face_chunk = meshchunk.get_first(0x0912)
+    if vertex_chunk is None or face_chunk is None:
+        return []
+    mesh = Mesh3d()
+    mesh.verts = get_point_array(vertex_chunk.data)
+    mesh.faces, mesh.mats, mesh.smoothing = get_mesh_polys(face_chunk.data)
+    channel_types = {0x0924, 0x0959}
+    read_mesh_maps(mesh, meshchunk.children, channel_types, 0x0916, 0x0918,
+                   get_point_array, get_uvw_coords, default_channel=1)
+    read_mesh_maps(mesh, meshchunk.children, channel_types, 0x2394, 0x2396,
+                   get_point_array, get_uvw_coords)
+    return create_shape(context, settings, node, mesh, mat)
 
 
-def create_shell(context, settings, node, shell, mat, mtx):
-    refs = get_references(shell)
-    created = []
-    if refs:
-        msh = refs[-1]
-        created, uid = create_mesh(context, settings, node, msh, mat, mtx)
-    return created
+def stored_mesh_layout(source):
+    """Recognize standard mesh serialization directly on another geometry class."""
+    if get_super_id(source) != 0x10 or get_guid(source) == BONE:
+        return None
+    geometry = source.get_first(0x08FE)
+    if not getattr(geometry, 'children', None):
+        return None
+
+    def counted_records(kind, stride, minimum):
+        chunk = geometry.get_first(kind)
+        data = chunk.data if chunk is not None else None
+        if not isinstance(data, bytes) or len(data) < 4:
+            return False
+        count = i32(data)
+        return count >= minimum and len(data) == 4 + count * stride
+
+    if counted_records(0x0914, 12, 3) and counted_records(0x0912, 20, 1):
+        return 'TRI'
+    if not counted_records(0x0100, 16, 3):
+        return None
+    faces = geometry.get_first(0x011A)
+    if faces is not None and isinstance(faces.data, bytes) and len(faces.data) >= 22:
+        count, degree = struct.unpack_from('<II', faces.data)
+        if 0 < count <= (len(faces.data) - 4) // 18 and 3 <= degree <= (len(faces.data) - 10) // 4:
+            return 'POLY'
+    if counted_records(0x0108, 24, 1):
+        return 'POLY'
+    for chunk in geometry.children:
+        if chunk.types == 0x0118 and getattr(chunk, 'children', None):
+            indices = chunk.get_first(0x0110)
+            if indices is not None and isinstance(indices.data, bytes) and len(indices.data) >= 16:
+                if len(indices.data) == 4 + i32(indices.data) * 4:
+                    return 'POLY'
+        if chunk.types == 0x0310 and isinstance(chunk.data, bytes) and len(chunk.data) >= 16:
+            if 3 <= i32(chunk.data) <= (len(chunk.data) - 4) // 4:
+                return 'POLY'
+    return None
+
+
+def get_primitive_parameters(primitive):
+    references = get_references(primitive)
+    block = references[0] if references else get_reference(primitive).get(0)
+    if block is None:
+        return {}
+    parameters = {}
+    for child in block.children:
+        if isinstance(child.data, bytes) and (child.types, len(child.data)) in {(0x000A, 15), (0x000E, 19)}:
+            # Legacy PB2 records retain the explicit parameter ID and store the scalar at the end.
+            parameters[i16(child.data)] = child.data[-4:]
+        elif child.types == 0x100E and len(child.data) >= 11:
+            parameters[i16(child.data)] = child.data[-4:]
+        elif child.types == 0x0002:
+            index = child.get_first(0x0003)
+            value = child.get_first(0x0100) or child.get_first(0x0101)
+            if index is not None and value is not None and len(value.data) == 4:
+                parameters[i32(index.data)] = value.data
+    if not parameters:
+        for index, child in enumerate(block.children[1:]):
+            if isinstance(child.data, bytes) and len(child.data) == PACKED_PRIMITIVE_PARAMETER_SIZE:
+                parameters[index] = child.data[-4:]
+    return parameters
+
+
+def get_primitive_float(parameters, index, default=0.0):
+    data = parameters.get(index)
+    value = get_float(data)[0] if data is not None else default
+    if not math.isfinite(value):
+        raise ValueError(f"Non-finite primitive parameter {index}")
+    return value
+
+
+def get_primitive_segments(parameters, index, default, minimum=1):
+    data = parameters.get(index)
+    value = struct.unpack("<i", data)[0] if data is not None else default
+    return value if minimum <= value <= 1024 else default
+
+
+def finish_primitive(context, settings, node, mat, note=None):
+    filename, obtypes, search = settings
+    obj = context.object
+    obj.name = get_node_name(node)
+    if 'UV' not in obtypes:
+        for layer in list(obj.data.uv_layers):
+            obj.data.uv_layers.remove(layer)
+    if 'MATERIAL' in obtypes:
+        adjust_material(filename, search, obj, mat)
+    if note:
+        obj["max_import_note"] = "\n".join(filter(None, [obj.get("max_import_note"), note]))
+    return [obj]
 
 
 def create_plane(context, settings, node, plane, mat, mtx):
-    created = []
-    name = node.get_first(0x0962)
-    filename, obtypes, search = settings
-    parablock = get_references(plane)[0]
-    if len(parablock.children[1].data) > 11:
-        values = parablock.children
-        length = get_float(values[1].data, len(values[1].data)-4)[0]
-        width = get_float(values[2].data, len(values[2].data)-4)[0]
-    else:
-        try:
-            length = get_float(parablock.children[2].get_first(0x100).data)[0]
-            width = get_float(parablock.children[3].get_first(0x100).data)[0]    
-        except:
-            length = UNPACK_BOX_DATA(parablock.children[1].data)[6]
-            width = UNPACK_BOX_DATA(parablock.children[2].data)[6]
-    bpy.ops.mesh.primitive_plane_add(size=1.0, scale=(width, length, 0.0))
-    obj = context.selected_objects[0]
-    if name is not None:
-        obj.name = name.data
-    if ('MATERIAL' in obtypes):
-        adjust_material(filename, search, obj, mat)
-    adjust_matrix(obj, mtx)
-    created.append(obj)
-    return created
+    parameters = get_primitive_parameters(plane)
+    if not {0, 1} <= parameters.keys():
+        return []
+    length = get_primitive_float(parameters, 0)
+    width = get_primitive_float(parameters, 1)
+    length_segments = get_primitive_segments(parameters, 2, 1)
+    width_segments = get_primitive_segments(parameters, 3, 1)
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=width_segments,
+                                   y_subdivisions=length_segments,
+                                   size=1.0, calc_uvs='UV' in settings[1])
+    context.object.data.transform(mathutils.Matrix.Diagonal((width, length, 1.0, 1.0)))
+    return finish_primitive(context, settings, node, mat)
 
 
 def create_box(context, settings, node, box, mat, mtx):
-    created = []
-    name = node.get_first(0x0962)
-    filename, obtypes, search = settings
-    parablock = get_references(box)
-    if parablock:
-        values = parablock[0].children
-        if len(parablock[0].children[1].data) > 11:
-            length = get_float(values[1].data, len(values[1].data)-4)[0]
-            width = get_float(values[2].data, len(values[2].data)-4)[0]
-            depth = get_float(values[3].data, len(values[3].data)-4)[0]
-        else:
-            try:
-                length = get_float(values[2].get_first(0x100).data)[0]
-                width = get_float(values[3].get_first(0x100).data)[0]
-                depth = get_float(values[4].get_first(0x100).data)[0]
-            except:
-                length = UNPACK_BOX_DATA(values[1].data)[6]
-                width  = UNPACK_BOX_DATA(values[2].data)[6]
-                depth = UNPACK_BOX_DATA(values[3].data)[6]
-        height = -depth if (depth < 0) else depth
-        bpy.ops.mesh.primitive_cube_add(size=1.0, scale=(width, length, height))
-        obj = context.selected_objects[0]
-        if name is not None:
-            obj.name = name.data
-        if ('MATERIAL' in obtypes):
-            adjust_material(filename, search, obj, mat)
-    else:
-        obj = bpy.data.objects.new(name.data, None)
-        context.view_layer.active_layer_collection.collection.objects.link(obj)
-        obj.empty_display_type = 'CUBE'
-    adjust_matrix(obj, mtx)
-    created.append(obj)
-    return created
+    parameters = get_primitive_parameters(box)
+    if not {0, 1, 2} <= parameters.keys():
+        return []
+    length, width, height = (get_primitive_float(parameters, index) for index in range(3))
+    segments = [get_primitive_segments(parameters, index, 1) for index in range(3, 6)]
+    mesh = Mesh3d()
+    vertices = {}
+    uv_coords, uv_faces = [], []
+    use_uvs = 'UV' in settings[1]
+    # fixed axis, side, U axis, V axis, material ID, and winding.
+    sides = ((2, 0, 0, 1, 1, False), (2, 1, 0, 1, 0, True),
+             (1, 0, 0, 2, 4, True), (0, 1, 1, 2, 3, True),
+             (1, 1, 0, 2, 5, False), (0, 0, 1, 2, 2, False))
+    for side_index, (axis, side, u_axis, v_axis, material, forward) in enumerate(sides):
+        u_count, v_count = segments[u_axis], segments[v_axis]
+        for v in range(v_count):
+            for u in range(u_count):
+                face, uv_face = [], []
+                corners = ((u, v), (u + 1, v), (u + 1, v + 1), (u, v + 1))
+                if forward == (height < 0):
+                    corners = corners[::-1]
+                for corner_u, corner_v in corners:
+                    grid = [0, 0, 0]
+                    grid[axis] = side * segments[axis]
+                    grid[u_axis], grid[v_axis] = corner_u, corner_v
+                    key = tuple(grid)
+                    index = vertices.get(key)
+                    if index is None:
+                        index = vertices[key] = len(vertices)
+                        mesh.verts.extend((abs(width) * (grid[0] / segments[0] - 0.5),
+                                           abs(length) * (grid[1] / segments[1] - 0.5),
+                                           height * grid[2] / segments[2]))
+                    face.append(index)
+                    if use_uvs:
+                        texture_u = corner_u / u_count
+                        if not forward:
+                            texture_u = 1.0 - texture_u
+                        uv_face.append(len(uv_coords) // 3)
+                        uv_coords.extend((texture_u, corner_v / v_count, 0.0))
+                mesh.faces.append(face)
+                mesh.mats.append(material)
+                mesh.smoothing.append(1 << (side_index + 1))
+                if use_uvs:
+                    uv_faces.append(uv_face)
+    if use_uvs:
+        mesh.maps[1] = uv_coords, uv_faces
+    return create_shape(context, settings, node, mesh, mat)
 
 
 def create_sphere(context, settings, node, sphere, mat, mtx):
-    created = []
-    name = node.get_first(0x0962)
-    filename, obtypes, search = settings
-    parablock = get_references(sphere)[0]
-    if len(parablock.children[1].data) > 11:
-        values = parablock.children[1]
-        rd = get_float(values.data, len(values.data)-4)[0]
-    else:
-        value = parablock.children[2].get_first(0x100)
-        if value is None:
-           value = parablock.children[3].get_first(0x100) 
-        try:
-            rd = get_float(value.data)[0]
-        except:
-            rd = UNPACK_BOX_DATA(parablock.children[1].data)[6]
-    bpy.ops.mesh.primitive_uv_sphere_add(radius=rd)
-    obj = context.selected_objects[0]
-    if name is not None:
-        obj.name = name.data
-    if ('MATERIAL' in obtypes):
-        adjust_material(filename, search, obj, mat)
-    adjust_matrix(obj, mtx)
-    created.append(obj)
-    return created
+    parameters = get_primitive_parameters(sphere)
+    if 0 not in parameters:
+        return []
+    radius = abs(get_primitive_float(parameters, 0))
+    segments = get_primitive_segments(parameters, 1, 32, minimum=4)
+    bpy.ops.mesh.primitive_uv_sphere_add(radius=radius, segments=segments, ring_count=segments // 2)
+    if parameters.get(5, b"\0" * 4) != b"\0" * 4:
+        context.object.data.transform(mathutils.Matrix.Translation((0.0, 0.0, radius)))
+    hemisphere = get_primitive_float(parameters, 3)
+    note = "Sphere hemisphere was rebuilt as a full sphere" if hemisphere else None
+    return finish_primitive(context, settings, node, mat, note)
 
 
 def create_torus(context, settings, node, torus, mat, mtx):
-    created = []
-    name = node.get_first(0x0962)
-    filename, obtypes, search = settings
-    parablock = get_references(torus)[0]
-    if len(parablock.children[1].data) > 11:
-        values = parablock.children
-        rd1 = get_float(values[1].data, len(values[1].data)-4)[0]
-        rd2 = get_float(values[2].data, len(values[2].data)-4)[0]
-    else:
-        try:
-            rd1 = get_float(parablock.children[2].get_first(0x100).data)[0]
-            rd2 = get_float(parablock.children[3].get_first(0x100).data)[0]
-        except:
-            rd1 = UNPACK_BOX_DATA(parablock.children[1].data)[6]
-            rd2 = UNPACK_BOX_DATA(parablock.children[2].data)[6]
-    bpy.ops.mesh.primitive_torus_add(major_radius=rd1, minor_radius=rd2)
-    obj = context.selected_objects[0]
-    if name is not None:
-        obj.name = name.data
-    if ('MATERIAL' in obtypes):
-        adjust_material(filename, search, obj, mat)
-    adjust_matrix(obj, mtx)
-    created.append(obj)
-    return created
+    parameters = get_primitive_parameters(torus)
+    if not {0, 1} <= parameters.keys():
+        return []
+    major_radius = abs(get_primitive_float(parameters, 0))
+    minor_radius = abs(get_primitive_float(parameters, 1))
+    major_segments = get_primitive_segments(parameters, 4, 48, minimum=3)
+    minor_segments = get_primitive_segments(parameters, 5, 12, minimum=3)
+    bpy.ops.mesh.primitive_torus_add(major_radius=major_radius, minor_radius=minor_radius,
+                                    major_segments=major_segments, minor_segments=minor_segments)
+    return finish_primitive(context, settings, node, mat)
 
 
 def create_cylinder(context, settings, node, cylinder, mat, mtx):
-    created = []
-    name = node.get_first(0x0962)
-    filename, obtypes, search = settings
-    parablock = get_references(cylinder)
-    if parablock:
-        values = parablock[0].children
-        if len(values[1].data) > 11:
-            rd = get_float(values[1].data, len(values[1].data)-4)[0]
-            hg = get_float(values[2].data, len(values[2].data)-4)[0]
-        else:
-            try:
-                rd = get_float(values[2].get_first(0x100).data)[0]
-                hg = get_float(values[3].get_first(0x100).data)[0]
-            except:
-                rd = UNPACK_BOX_DATA(values[1].data)[6]
-                hg = UNPACK_BOX_DATA(values[2].data)[6]
-        rad = -rd if (rd < 0) else rd
-        height = -hg if (hg < 0) else hg
-        bpy.ops.mesh.primitive_cylinder_add(radius=rad, depth=height)
-        obj = context.selected_objects[0]
-        if name is not None:
-            obj.name = name.data
-        if ('MATERIAL' in obtypes):
-            adjust_material(filename, search, obj, mat)
-    else:
-        obj = bpy.data.objects.new(name.data, None)
-        context.view_layer.active_layer_collection.collection.objects.link(obj)
-    adjust_matrix(obj, mtx)
-    created.append(obj)
-    return created
+    parameters = get_primitive_parameters(cylinder)
+    if not {0, 1} <= parameters.keys():
+        return []
+    radius = abs(get_primitive_float(parameters, 0))
+    height = get_primitive_float(parameters, 1)
+    sides = get_primitive_segments(parameters, 4, 32, minimum=3)
+    bpy.ops.mesh.primitive_cylinder_add(vertices=sides, radius=radius, depth=abs(height))
+    context.object.data.transform(mathutils.Matrix.Translation((0.0, 0.0, height / 2.0)))
+    height_segments = get_primitive_segments(parameters, 2, 1)
+    cap_segments = get_primitive_segments(parameters, 3, 1)
+    note = None
+    if height_segments > 1 or cap_segments > 1:
+        note = "Cylinder height and cap subdivisions were not retained"
+    return finish_primitive(context, settings, node, mat, note)
 
 
 def create_cone(context, settings, node, cone, mat, mtx):
-    created = []
-    name = node.get_first(0x0962)
-    filename, obtypes, search = settings
-    parablock = get_references(cone)[0]
-    if len(parablock.children[1].data) > 11:
-        values = parablock.children
-        rd1 = get_float(values[1].data, len(values[1].data)-4)[0]
-        rd2 = get_float(values[2].data, len(values[2].data)-4)[0]
-        hgt = get_float(values[3].data, len(values[3].data)-4)[0]
-    else:
-        try:
-            rd1 = get_float(parablock.children[2].get_first(0x100).data)[0]
-            rd2 = get_float(parablock.children[3].get_first(0x100).data)[0]
-            hgt = get_float(parablock.children[4].get_first(0x100).data)[0] 
-        except:
-            rd1 = UNPACK_BOX_DATA(parablock.children[1].data)[6]
-            rd2 = UNPACK_BOX_DATA(parablock.children[2].data)[6]
-            hgt = UNPACK_BOX_DATA(parablock.children[3].data)[6]
-    height = -hgt if (hgt < 0) else hgt
-    bpy.ops.mesh.primitive_cone_add(radius1=rd1, radius2=rd2, depth=height)
-    obj = context.selected_objects[0]
-    if name is not None:
-        obj.name = name.data
-    if ('MATERIAL' in obtypes):
-        adjust_material(filename, search, obj, mat)
-    adjust_matrix(obj, mtx)
-    created.append(obj)
-    return created
-
-
-def create_skipable(context, node, skip):
-    name = node.get_first(0x0962)
-    if name is not None:
-        name = name.data
-        print("\tskipping %s '%s'... " % (skip, name))
-    return []
+    parameters = get_primitive_parameters(cone)
+    if not {0, 1, 2} <= parameters.keys():
+        return []
+    radius1, radius2, height = (get_primitive_float(parameters, index) for index in range(3))
+    bottom, top = (radius1, radius2) if height >= 0 else (radius2, radius1)
+    bpy.ops.mesh.primitive_cone_add(radius1=abs(bottom), radius2=abs(top), depth=abs(height))
+    context.object.data.transform(mathutils.Matrix.Translation((0.0, 0.0, height / 2.0)))
+    return finish_primitive(context, settings, node, mat)
 
 
 def create_mesh(context, settings, node, msh, mat, mtx):
+    from .extra_primitives import CAPSULE, TUBE, create_capsule, create_tube
+    from .geosphere import GEOSPHERE, create_geosphere
+
     created = []
     uid = get_guid(msh)
     if msh is not None:
-        object_list.clear()
         if (uid in {POLY_MESH, EDIT_POLY}):
             created = create_editable_poly(context, settings, node, msh, mat)
         elif msh.get_first(0x08FE) and (uid in {0x10, 0x11, 0x12, 0x16, 0x19, EDIT_MESH}):
@@ -2178,6 +2600,8 @@ def create_mesh(context, settings, node, msh, mat, mtx):
             created = create_box(context, settings, node, msh, mat, mtx)
         elif (uid == 0x011 and 'PRIMITIVE' in settings[1]):
             created = create_sphere(context, settings, node, msh, mat, mtx)
+        elif uid == GEOSPHERE and 'PRIMITIVE' in settings[1]:
+            created = create_geosphere(context, settings, node, msh, mat)
         elif (uid == 0x012 and 'PRIMITIVE' in settings[1]):
             created = create_cylinder(context, settings, node, msh, mat, mtx)
         elif (uid == 0x020 and 'PRIMITIVE' in settings[1]):
@@ -2186,147 +2610,461 @@ def create_mesh(context, settings, node, msh, mat, mtx):
             created = create_cone(context, settings, node, msh, mat, mtx)
         elif (uid == PLANE and 'PRIMITIVE' in settings[1]):
             created = create_plane(context, settings, node, msh, mat, mtx)
-        elif (uid in {0x2032, 0x2033}):
-            created = create_shell(context, settings, node, msh, mat, mtx)
-        elif (uid == DUMMY and 'EMPTY' in settings[1]):
-            created = [create_dummy_object(context, node, uid)]
-        elif (uid == BIPED_OBJ and 'ARMATURE' in settings[1]):
-            created = [create_dummy_object(context, node, uid)]
-        elif (uid == BOOLEAN):
-            boolrefs = get_references(get_references(msh)[0])
-            for ref in boolrefs:
-                created, uid = create_mesh(context, settings, node, ref, mat, mtx)  
-        else:
-            skip = SKIPPABLE.get(uid)
-            if (skip is not None):
-                created = create_skipable(context, node, skip)
+        elif uid == CAPSULE and 'PRIMITIVE' in settings[1]:
+            created = create_capsule(context, settings, node, msh, mat)
+        elif uid == TUBE and 'PRIMITIVE' in settings[1]:
+            created = create_tube(context, settings, node, msh, mat)
+        elif uid in {DUMMY, POINT} and 'EMPTY' in settings[1]:
+            created = [create_dummy_object(context, node, msh if uid == POINT else None)]
     return created, uid
 
 
-def create_object(context, settings, node, transform):
-    parent = get_node_parent(node)
-    nodename = get_node_name(node)
-    parentname = get_node_name(parent)
-    prs, msh, mat, lyr = get_matrix_mesh_material(node)
-    created, uid = create_mesh(context, settings, node, msh, mat, prs)
-    created = [idx for ob, idx in enumerate(created) if idx not in created[:ob]]
-    for obj in created:
-        if obj.name != nodename:
-            parent_dict[obj.name] = parentname
-        if (transform and obj.type == 'MESH'):
-            nodeloca = node.get_first(0x96A)
-            noderota = node.get_first(0x96B)
-            nodesize = node.get_first(0x96C)
-            quats = noderota.data if noderota else (0.0, 0.0, 0.0, 1.0)
-            pivot = mathutils.Vector(nodeloca.data if nodeloca else (0.0, 0.0, 0.0))
-            angle = mathutils.Quaternion((quats[3], quats[2], quats[1], quats[0]))
-            scale = mathutils.Vector(nodesize.data[:3] if nodesize else (1.0, 1.0, 1.0))
-            p_mtx = mathutils.Matrix.LocRotScale(pivot, angle, scale)
-            obj.data.transform(p_mtx)
-    matrix_dict[nodename] = create_matrix(prs)
-    parent_dict[nodename] = parentname
-    return nodename, created
+def saved_base_object(msh):
+    """Follow the stored base of a derived object without executing modifiers."""
+    seen = set()
+    while get_guid(msh) in {0x2032, 0x2033}:
+        if msh in seen:
+            return None
+        seen.add(msh)
+        refs = get_references(msh)
+        msh = refs[-1] if refs else None
+    return msh
 
 
-def make_scene(context, settings, mscale, transform, parent):
-    imported = []
-    for chunk in parent.children:
-        if isinstance(chunk, SceneChunk) and (get_guid(chunk) == 0x1 and get_super_id(chunk) == 0x1) or get_node_parent(chunk):
+def object_offset(node):
+    location = node.get_first(0x096A)
+    rotation = node.get_first(0x096B)
+    scale = node.get_first(0x096C)
+    location = mathutils.Vector(location.data[:3]) if location else mathutils.Vector()
+    # Stored Max quaternions make row-vector matrices; Blender uses column vectors.
+    # See Ryzom's pipeline_max_export_common/max_math.cpp, quatToMatrix3 and composePRS.
+    def rotation_matrix(values):
+        x, y, z, w = values
+        return mathutils.Quaternion((w, -x, -y, -z)).normalized().to_matrix().to_4x4()
+
+    rotate = rotation_matrix(rotation.data[:4]) if rotation else mathutils.Matrix.Identity(4)
+    dimensions = scale.data[:3] if scale else (1.0, 1.0, 1.0)
+    stretch = mathutils.Matrix.Diagonal((*dimensions, 1.0))
+    if scale and len(scale.data) >= 7:
+        axes = rotation_matrix(scale.data[3:7])
+        stretch = axes @ stretch @ axes.inverted()
+    return mathutils.Matrix.Translation(location) @ stretch @ rotate
+
+
+def create_object(context, settings, node, msh, mat, transform, instances, report, group=False):
+    from .mesh_normals import apply_saved_normals
+    from .scene_objects import create_scene_object
+
+    source = saved_base_object(msh)
+    obj_type = get_guid(source)
+    offset = mathutils.Matrix.Identity(4)
+    if transform:
+        try:
+            offset = object_offset(node)
+        except (AttributeError, TypeError, ValueError) as exc:
+            report(node, f"Object offset could not be read; used the default offset: {exc}")
+    geometry_key = None
+    editable = obj_type in {EDIT_MESH, EDIT_POLY, POLY_MESH}
+    layout = None if editable else stored_mesh_layout(source)
+    if editable or layout:
+        geometry_key = (msh, mat, tuple(value for row in offset for value in row))
+        if geometry_key in instances:
+            mesh, note = instances[geometry_key]
+            obj = bpy.data.objects.new(get_node_name(node), mesh)
+            if note:
+                obj['max_import_note'] = note
+            context.view_layer.active_layer_collection.collection.objects.link(obj)
+            if source is not msh:
+                report(node, "Imported the saved base mesh. Modifier results may differ.")
+            return [obj]
+
+    stored_poly = False
+    if msh is None and group and 'EMPTY' in settings[1]:
+        created = [create_dummy_object(context, node)]
+    else:
+        created, _ = create_mesh(context, settings, node, source, mat, None)
+        if not created:
+            created = create_scene_object(context, node, source) or []
+        if not created and layout:
+            stored_poly = layout == 'POLY'
+            reader = create_editable_poly if stored_poly else create_editable_mesh
+            created = reader(context, settings, node, source, mat)
+            for obj in created:
+                note = f"Read the standard saved mesh from {get_cls_name(source)}."
+                obj["max_import_note"] = "\n".join(filter(None, (obj.get("max_import_note"), note)))
+
+    if not created:
+        if obj_type != BONE or 'ARMATURE' not in settings[1]:
+            reason = SKIPPABLE.get(obj_type) or get_cls_name(source)
+            report(node, f"Skipped {reason}: no supported object data or disabled by import options.")
+        return []
+
+    for obj in dict.fromkeys(created):
+        if not offset.is_identity and obj.type in {'MESH', 'CURVE'}:
+            obj.data.transform(offset)
+        if obj.type == 'MESH':
             try:
-                imported.append(create_object(context, settings, chunk, transform))
-            except Exception as exc:
-                print("\tImportError: %s %s" % (exc, chunk), get_node_name(chunk))
+                _, normal_note = apply_saved_normals(obj.data, msh, source, offset, stored_poly)
+            except (AttributeError, IndexError, TypeError, ValueError, RuntimeError) as exc:
+                normal_note = f"Saved normals could not be applied: {exc}"
+            if normal_note:
+                notes = (obj.get('max_import_note'), normal_note)
+                obj['max_import_note'] = "\n".join(filter(None, notes))
+    if geometry_key is not None and len(created) == 1 and created[0].type == 'MESH':
+        instances[geometry_key] = created[0].data, created[0].get('max_import_note')
+    if source is not msh:
+        report(node, "Imported the saved base object. Modifier results may differ.")
+    return list(dict.fromkeys(created))
 
-    # Apply matrix and assign parents to objects
-    objects = dict(imported)
-    for idx, objs in objects.items():
-        pt_name = parent_dict.get(idx)
-        parents = objects.get(pt_name)
-        obj_mtx = matrix_dict.get(idx, mathutils.Matrix())
-        prt_mtx = matrix_dict.get(pt_name, mathutils.Matrix())
-        for obj in objs:
-            if parents:
-                try:
-                    obj.parent = parents[0]
-                except TypeError as te:
-                    print("\tTypeError: %s '%s'" % (te, pt_name))
-            if obj_mtx:
-                if obj.parent and obj.parent.empty_display_type != 'SINGLE_ARROW':
-                    trans_mtx = obj.parent.matrix_world @ obj_mtx
+
+def resolve_world_matrices(nodes, parents, local, report):
+    world = {}
+    for node in nodes:
+        chain = []
+        visited = set()
+        current = node
+        while current in local and current not in world:
+            if current in visited:
+                parents[chain[-1]] = None
+                report(chain[-1], "Ignored a cyclic parent reference.")
+                current = None
+                break
+            visited.add(current)
+            chain.append(current)
+            current = parents[current]
+        matrix = world.get(current, mathutils.Matrix.Identity(4))
+        for current in reversed(chain):
+            matrix = matrix @ local[current]
+            world[current] = matrix
+    return world
+
+
+def layer_collection(layer, layers, collection):
+    if layer is None or get_guid(layer) != LAYER:
+        return None
+    if layer not in layers:
+        name_chunk = layer.get_first(0x1010)
+        data = getattr(name_chunk, 'raw_data', b'')
+        if not data:
+            return None
+        try:
+            name = data.rstrip(b'\0').decode('utf-8')
+        except UnicodeDecodeError:
+            name = data.rstrip(b'\0').decode('cp1252', errors='replace')
+        if not name or name == '0':
+            return None
+        child = bpy.data.collections.new(name)
+        collection.children.link(child)
+        layers[layer] = child
+    return layers[layer]
+
+
+def apply_node_matrix(obj, matrix, collection):
+    """Preserve a saved static affine transform beyond Blender's TRS basis."""
+    obj.matrix_basis = matrix
+    basis = obj.matrix_basis.copy()
+    if all(abs(a - b) <= 1e-6 * max(1.0, abs(a)) for row, restored in zip(matrix, basis)
+           for a, b in zip(row, restored)):
+        return False
+    if abs(basis.determinant()) <= 1e-12:
+        basis = mathutils.Matrix.Identity(4)
+        obj.matrix_basis = basis
+    if obj.parent is None:
+        carrier = bpy.data.objects.new(f"{obj.name} - MAX Transform", None)
+        collection.objects.link(carrier)
+        carrier.empty_display_size = 0.0
+        carrier.hide_select = True
+        carrier['max_transform_carrier'] = True
+        obj.parent = carrier
+    obj.matrix_parent_inverse = matrix @ basis.inverted()
+    return True
+
+
+def apply_target_orientation(context, imported, looks, world_matrices, report):
+    if not looks:
+        return
+    context.view_layer.update()
+    for node, (target, _position, roll) in looks.items():
+        if target not in world_matrices:
+            report(node, "Look-at target was unavailable.")
+            continue
+        for obj in imported[node]:
+            if obj.type not in {'CAMERA', 'LIGHT'}:
+                continue
+            location, _, scale = obj.matrix_world.decompose()
+            direction = world_matrices[target].translation - location
+            if direction.length_squared <= 1e-12:
+                report(node, "Look-at target coincides with the object.")
+                continue
+            rotation = direction.to_track_quat('-Z', 'Y')
+            if roll:
+                rotation @= mathutils.Quaternion((0.0, 0.0, 1.0), roll)
+            obj.matrix_world = mathutils.Matrix.LocRotScale(location, rotation, scale)
+            if imported.get(target):
+                constraint = obj.constraints.new('DAMPED_TRACK')
+                constraint.target = imported[target][0]
+                constraint.track_axis = 'TRACK_NEGATIVE_Z'
+
+
+def make_scene(context, settings, mscale, transform, parent, diagnostics):
+    from .rig import import_rig_and_animation, read_prs_matrix, saved_prs_controller
+    from .scene_objects import finalize_camera, get_look_at
+
+    node_ids = {chunk: idx for idx, chunk in enumerate(parent.children)}
+
+    def report(node, message):
+        diagnostics.append(f"{settings[0]} [{node_ids.get(node, '?')}] {get_node_name(node)}: {message}")
+
+    nodes = [
+        chunk for chunk in parent.children
+        if isinstance(chunk, SceneChunk)
+        and (get_guid(chunk) == 0x1 and get_super_id(chunk) == 0x1 or get_node_parent(chunk) is not None)
+    ]
+    parents = {node: get_node_parent(node) for node in nodes}
+    group_nodes = set(parents.values())
+    local = {}
+    imported = {}
+    instances = {}
+    looks = {}
+    camera_sources = {}
+    layers = {}
+    node_layers = {}
+    collection = context.view_layer.active_layer_collection.collection
+    for node in nodes:
+        local[node] = mathutils.Matrix.Identity(4)
+        try:
+            prs, msh, mat, layer = get_matrix_mesh_material(node)
+            node_layers[node] = layer
+        except (AttributeError, IndexError, TypeError, ValueError) as exc:
+            imported[node] = []
+            report(node, f"Object references could not be read: {exc}")
+            continue
+        if transform:
+            try:
+                look = get_look_at(node)
+                if look:
+                    looks[node] = look
+                    local[node] = mathutils.Matrix.Translation(look[1])
                 else:
-                    trans_mtx = prt_mtx @ obj_mtx
-                if transform:
-                    obj.matrix_world = trans_mtx
-                obj.matrix_world = mscale @ obj.matrix_world
+                    local[node] = read_prs_matrix(prs, get_guid, get_references, create_matrix)
+                    saved_prs = saved_prs_controller(prs, get_guid, get_references)
+                    if saved_prs is not prs:
+                        report(node, f"Read saved PRS from {get_cls_name(prs)}; solver behavior was skipped.")
+                    elif prs is not None and get_guid(prs) != 0x2005:
+                        report(node, f"Unsupported transform controller {get_cls_name(prs)}; used the default transform.")
+            except (AttributeError, IndexError, TypeError, ValueError) as exc:
+                report(node, f"Object transform could not be read: {exc}")
+        try:
+            imported[node] = create_object(
+                context, settings, node, msh, mat, transform, instances, report, node in group_nodes,
+            )
+            if any(obj.type == 'CAMERA' for obj in imported[node]):
+                camera_sources[node] = saved_base_object(msh)
+        except Exception as exc:
+            report(node, f"Import error: {exc}")
+            imported[node] = []
+
+    world = resolve_world_matrices(nodes, parents, local, report)
+    world_matrices = {node: mscale @ matrix for node, matrix in world.items()}
+    length_scale = mscale.col[0].xyz.length
+    for node, objs in imported.items():
+        parent_node = parents[node]
+        while parent_node in parents and not imported.get(parent_node):
+            parent_node = parents[parent_node]
+        for obj in objs:
+            intrinsic = obj.matrix_basis.copy()
+            if obj.type == 'FONT' and transform:
+                try:
+                    intrinsic = object_offset(node) @ intrinsic
+                except (AttributeError, TypeError, ValueError):
+                    pass  # Object creation already reported the unreadable offset.
+            if imported.get(parent_node):
+                obj.parent = imported[parent_node][0]
+                if parent_node is parents[node]:
+                    matrix = local[node] @ intrinsic
+                else:
+                    matrix = world[parent_node].inverted_safe() @ world[node] @ intrinsic
+                    report(node, "Attached to nearest imported ancestor because the original parent was skipped.")
+            else:
+                matrix = world_matrices[node] @ intrinsic
+            if apply_node_matrix(obj, matrix, collection):
+                report(node, "Preserved the saved affine matrix with a static parent correction.")
+            parent_chunk = node.get_first(0x0960)
+            if node in group_nodes and obj.type == 'EMPTY' and parent_chunk and len(parent_chunk.data) >= 8:
+                if struct.unpack_from('<I', parent_chunk.data, 4)[0] & 0x40:
+                    obj['max_group_head'] = True
+            target_layer = layer_collection(node_layers.get(node), layers, collection)
+            if target_layer:
+                target_layer.objects.link(obj)
+                if obj.name in collection.objects:
+                    collection.objects.unlink(obj)
+            if obj.type == 'CAMERA' and node in camera_sources:
+                target = looks[node][0] if node in looks else None
+                target_distance = (
+                    (world_matrices[target].translation - world_matrices[node].translation).length
+                    if target in world_matrices else None
+                )
+                try:
+                    finalize_camera(obj, camera_sources[node], target_distance, length_scale)
+                except (AttributeError, IndexError, TypeError, ValueError) as exc:
+                    report(node, f"Camera parameters could not be read: {exc}")
+            notes = {obj.get('max_import_note', '')}
+            if hasattr(obj.data, 'materials'):
+                notes.update(
+                    material.get('max_import_note', '') for material in obj.data.materials if material is not None
+                )
+            for note in sorted(notes - {''}):
+                for line in note.splitlines():
+                    report(node, line)
+
+    apply_target_orientation(context, imported, looks, world_matrices, report)
+    import_rig_and_animation(
+        context, settings, imported, mscale, world_matrices=world_matrices,
+        get_references=get_references, get_guid=get_guid, get_super_id=get_super_id,
+        get_node_parent=parents.get, get_node_name=get_node_name, create_matrix=create_matrix,
+        get_matrix_mesh_material=get_matrix_mesh_material, report=report, use_transform=transform,
+        get_reference=get_reference, object_offset=object_offset,
+    )
+    return len({obj for objs in imported.values() for obj in objs})
 
 
-def read_meta_data(maxfile):
-    """The asset paths (FileAssetMetaData), found by name: with the Summary Information streams
-    present it is not the 11th entry."""
+def read_asset_paths(data, version, directory):
+    """Read GUIDs and counted UTF-16 strings in FileAssetMetaData2/3."""
+    paths = {}
+    offset = 0
+    while offset < len(data):
+        asset_id = data[offset:offset + 16]
+        if len(asset_id) != 16:
+            raise ValueError("Truncated asset GUID")
+        offset += 16
+        fields = []
+        for _ in range(version):
+            length, = struct.unpack_from('<I', data, offset)
+            offset += 4
+            end = offset + length * 2
+            if data[end:end + 2] != b'\0\0':
+                raise ValueError("Invalid length or terminator in asset path table")
+            fields.append(data[offset:end].decode('utf-16-le'))
+            offset = end + 2
+        path = fields[1]
+        if version == 3 and fields[2]:
+            resolved = Path(fields[2].replace('\\', '/'))
+            if not path or (resolved.is_absolute() and resolved.is_file()
+                            and not (directory / path.replace('\\', '/')).is_file()):
+                path = fields[2]
+        if path:
+            paths[asset_id] = path
+    return paths
+
+
+def read_meta_data(maxfile, filename=None):
     for entry in maxfile.direntries:
-        if entry is not None and entry.name.startswith('FileAssetMetaData'):
+        if entry is None:
+            continue
+        name = entry.name.casefold()
+        if name in {'fileassetmetadata2', 'fileassetmetadata3'}:
+            with maxfile.openstream(entry.name) as stream:
+                directory = Path(filename).absolute().parent if filename else Path.cwd()
+                return read_asset_paths(stream.read(), int(name[-1]), directory)
+        if name == 'fileassetmetadata':
             return read_chunks(maxfile, entry.name, superId=0xB)
-    metasid = min(max(entry.sid for entry in maxfile.direntries if entry is not None), 11)
-    return read_chunks(maxfile, maxfile.direntries[metasid].name, superId=metasid) if metasid >= 0xA else []
+    return []
 
 
-def read_scene(context, maxfile, settings, mscale, transform):
+def read_scene(context, maxfile, settings, mscale, transform, diagnostics):
     global SCENE_LIST, META_DATA
     SCENE_LIST = read_chunks(maxfile, 'Scene', SceneChunk)
-    META_DATA = read_meta_data(maxfile)
-    make_scene(context, settings, mscale, transform, SCENE_LIST[0])
-    # For debug: Print directory
-    # print('Directory', maxfile.direntries[0].kids_dict.keys())
+    try:
+        META_DATA = read_meta_data(maxfile, settings[0])
+    except (OSError, ValueError, struct.error) as exc:
+        META_DATA = []
+        diagnostics.append(f"{settings[0]}: asset paths could not be read: {exc}")
+    if not SCENE_LIST:
+        raise ValueError("The MAX Scene stream is empty")
+    return make_scene(context, settings, mscale, transform, SCENE_LIST[0], diagnostics)
 
 
-def read(context, filename, mscale, obtypes, search, transform):
-    if (is_maxfile(filename)):
-        settings = filename, obtypes, search
-        maxfile = ImportMaxFile(filename)
-        read_class_data(maxfile, filename)
-        read_config(maxfile, filename)
+def read(context, filename, mscale, obtypes, search, transform, diagnostics=None):
+    global SCENE_LIST, META_DATA
+    if diagnostics is None:
+        diagnostics = []
+    if not is_maxfile(filename):
+        raise ValueError("Not a MAX compound file")
+    settings = filename, obtypes, search
+    reset_material_import()
+    maxfile = ImportMaxFile()
+    try:
+        maxfile.open(filename)
         read_directory(maxfile, filename)
         read_class_directory(maxfile, filename)
-        read_video_postqueue(maxfile, filename)
-        read_scene(context, maxfile, settings, mscale, transform)
-    else:
-        print("File seems to be no 3D Studio Max file!")
+        return read_scene(context, maxfile, settings, mscale, transform, diagnostics)
+    finally:
+        if maxfile.fp is not None:
+            maxfile.close()
+        SCENE_LIST = []
+        META_DATA = []
+        reset_material_import()
 
 
-def load(operator, context, files=[], directory="", filepath="", scale_objects=1.0, use_collection=False,
+def load(operator, context, files=(), directory="", filepath="", scale_objects=1.0, use_collection=False,
          use_image_search=True, object_filter=None, use_apply_matrix=True, global_matrix=None):
-
-    parent_dict.clear()
-    matrix_dict.clear()
-
-    context.window.cursor_set('WAIT')
     mscale = mathutils.Matrix.Scale(scale_objects, 4)
     if global_matrix is not None:
         mscale = global_matrix @ mscale
 
-    if not object_filter:
-        object_filter = {'MATERIAL', 'UV', 'PRIMITIVE', 'EMPTY'}
+    if object_filter is None:
+        object_filter = {'MATERIAL', 'UV', 'PRIMITIVE', 'EMPTY', 'ARMATURE', 'ANIMATION'}
+    paths = [Path(directory) / fl.name for fl in files] if files else [Path(filepath)]
+    default_layer = context.view_layer.active_layer_collection
+    import_data = (
+        bpy.data.objects, bpy.data.collections, bpy.data.meshes, bpy.data.curves,
+        bpy.data.cameras, bpy.data.lights, bpy.data.armatures, bpy.data.shape_keys,
+        bpy.data.materials, bpy.data.images, bpy.data.actions,
+    )
+    diagnostics = []
+    imported = 0
+    if context.window:
+        context.window.cursor_set('WAIT')
+    try:
+        for path in paths:
+            existing = [set(blocks) for blocks in import_data]
+            selected = tuple(context.selected_objects)
+            active = context.view_layer.objects.active
+            collection = None
+            try:
+                if use_collection:
+                    collection = bpy.data.collections.new(path.stem)
+                    root = context.view_layer.layer_collection
+                    root.collection.children.link(collection)
+                    context.view_layer.active_layer_collection = root.children[collection.name]
+                imported += read(
+                    context, str(path), mscale, object_filter, use_image_search, use_apply_matrix, diagnostics,
+                )
+            except Exception as exc:
+                context.view_layer.active_layer_collection = default_layer
+                new_ids = {item for blocks, previous in zip(import_data, existing) for item in blocks if item not in previous}
+                if new_ids:
+                    bpy.data.batch_remove(ids=new_ids)
+                collection = None
+                for obj in context.selected_objects:
+                    obj.select_set(False)
+                for obj in selected:
+                    obj.select_set(True)
+                context.view_layer.objects.active = active
+                diagnostics.append(f"{path}: {exc}")
+            finally:
+                context.view_layer.active_layer_collection = default_layer
+                if collection is not None and not collection.all_objects:
+                    bpy.data.collections.remove(collection)
+    finally:
+        if context.window:
+            context.window.cursor_set('DEFAULT')
 
-    default_layer = context.view_layer.active_layer_collection.collection
-
-    if not len(files):
-        files = [Path(filepath)]
-        directory = Path(filepath).parent
-
-    for fl in files:
-        if use_collection:
-            collection = bpy.data.collections.new(Path(fl.name).stem)
-            context.scene.collection.children.link(collection)
-            context.view_layer.active_layer_collection = context.view_layer.layer_collection.children[collection.name]
-        read(context, os.path.join(directory, fl.name), mscale, obtypes=object_filter, search=use_image_search, transform=use_apply_matrix)
-
-    parent_dict.clear()
-    matrix_dict.clear()
-
-    active = context.view_layer.layer_collection.children.get(default_layer.name)
-    if active is not None:
-        context.view_layer.active_layer_collection = active
-
-    context.window.cursor_set('DEFAULT')
-
-    return {'FINISHED'}
+    if diagnostics:
+        report = bpy.data.texts.new("MAX Import Report")
+        report.write("\n".join(diagnostics) + "\n")
+        print(report.as_string())
+        operator.report({'WARNING'}, f"Imported {imported} objects with {len(diagnostics)} notes: {report.name}")
+    if not imported:
+        operator.report({'WARNING'}, "No supported MAX objects were imported")
+    return {'FINISHED'} if imported else {'CANCELLED'}
