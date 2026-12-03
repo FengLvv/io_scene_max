@@ -27,7 +27,7 @@ This fork ships version **1.9.5**, based on upstream **1.9.4**. The extension ma
 | Scene organization | Parent links, object offsets, group heads, layers as collections, compatible instances that share mesh data, and static affine transforms. |
 | Curves, cameras and lights | Saved Bézier splines, basic shapes, text outlines and editable TextPlus characters. Perspective and orthographic cameras, Physical Camera lens settings, standard and supported photometric lights, and look-at targets. |
 | Materials and textures | Principled BSDF inputs and image maps from recognized layouts, including Bitmap tiling, explicit UV channels and UDIM paths. Asset tables preserve Unicode paths. The import report identifies missing or ambiguous images and unsupported material slots. |
-| Rigs and animation | Generic bones, supported Skin weights and position, rotation and scale tracks. Ordinary Morpher channels become editable shape keys. Some imported tracks use linear interpolation. |
+| Rigs and animation | Generic bones, supported Skin weights and position, rotation and scale tracks. Ordinary Morpher channels become editable shape keys. Bezier and TCB position, rotation and scale keys follow their saved tangents and TCB parameters, including 3ds Max 3 Bezier layouts. Euler XYZ, Position XYZ and Morpher weight tracks use linear interpolation between saved values. |
 
 Vertex alpha is stored per face corner in `max_vertex_alpha` and in the alpha component of the `Color` layer when present. Vertex illumination uses `Illumination`. Nonzero UVW depth is available in a companion attribute such as `UVMap_W`. Channels beyond Blender’s UV layer limit use named three-component face-corner attributes.
 
@@ -57,6 +57,7 @@ Run the smoke test from the repository root.
 
 ```sh
 blender --background --factory-startup --python-exit-code 1 --python tests/smoke_import.py
+blender --background --factory-startup --python-exit-code 1 --python tests/check_key_curves.py
 ```
 
 To check real scenes, supply your own Studio template and presets, or audit a directory of `.max` files. The fixture files are distributed separately.
