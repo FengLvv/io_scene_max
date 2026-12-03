@@ -10,6 +10,8 @@ from struct import Struct, iter_unpack, unpack_from
 import bpy
 from mathutils import Euler, Matrix, Quaternion, Vector
 
+from .key_curves import CONTROLLER_KEY_CHUNKS, parse_keys, sample_ticks
+
 
 BONE = 0x2ECCA84028BF6E8D
 SKIN = 0x000156660095C723
@@ -88,10 +90,17 @@ class _Track:
     values: tuple = ()
     approximate: bool = False
     rotation: bool = False
+    curve: object = None
+
+    @property
+    def curved(self):
+        return self.curve is not None and self.curve.curved
 
     def sample(self, tick):
         if not self.times:
             return self.default
+        if self.curve is not None:
+            return self.curve.sample(tick)
         index = bisect_right(self.times, tick)
         if index == 0:
             return self.values[0]
@@ -114,6 +123,15 @@ class _Track:
 def _read_track(controller, class_id, default, rotation=False):
     chunk_id, default_id, count, stride = KEY_LAYOUTS[class_id]
     initial = _blender_orientation(_default_value(controller, default_id, count, default))
+    # Position, rotation and scale keys are evaluated with their saved
+    # Bezier tangents or TCB parameters, including the 3ds Max 3 layouts.
+    for curve_id in CONTROLLER_KEY_CHUNKS.get(class_id, ()):
+        payload = _chunk_bytes(controller, curve_id)
+        if payload is not None:
+            curve = parse_keys(curve_id, payload, _blender_orientation, rotation)
+            if not curve.times:
+                return _Track(initial, rotation=rotation)
+            return _Track(initial, curve.times, curve.values, False, rotation, curve)
     payload = _chunk_bytes(controller, chunk_id)
     if payload is None:
         return _Track(initial, rotation=rotation)
@@ -143,6 +161,10 @@ class _Axes:
     def approximate(self):
         return self.index == 1 and bool(self.times) or any(track.approximate for track in self.tracks)
 
+    @property
+    def curved(self):
+        return False
+
     def sample(self, tick):
         xyz = tuple(track.sample(tick)[0] for track in self.tracks)
         if self.index == 1:
@@ -164,6 +186,10 @@ class _Transform:
     @property
     def approximate(self):
         return any(track.approximate for track in self.tracks)
+
+    @property
+    def curved(self):
+        return any(track.curved for track in self.tracks)
 
     def matrix(self, tick):
         location, rotation, scale = (track.sample(tick) for track in self.tracks)
@@ -647,6 +673,7 @@ def import_rig_and_animation(context, settings, imported, global_matrix, *, worl
             report(node, "Skin skipped: generic armature creation failed")
 
     rate = context.scene.render.fps / context.scene.render.fps_base / TICKS_PER_SECOND
+    ticks_per_frame = 1.0 / rate
     animated = set()
     if get_reference is not None and object_offset is not None:
         for node, (_, source) in sources.items():
@@ -671,7 +698,7 @@ def import_rig_and_animation(context, settings, imported, global_matrix, *, worl
             intrinsic = source_basis.inverted_safe() @ obj.matrix_basis
             obj.rotation_mode = 'QUATERNION'
             previous = None
-            for tick in sorted(transform.times):
+            for tick in sample_ticks(transform.times, ticks_per_frame, transform.curved):
                 basis = source_front @ transform.matrix(tick) @ intrinsic
                 previous = _key_matrix(obj, basis, tick * rate, previous)
             if transform.approximate:
@@ -680,18 +707,20 @@ def import_rig_and_animation(context, settings, imported, global_matrix, *, worl
 
     if armature is not None:
         bone_tracks = set()
+        bones_curved = False
         for node in bone_nodes:
             seen = set()
             while node is not None and node not in seen:
                 seen.add(node)
                 if node in transforms:
                     bone_tracks.update(transforms[node].times)
+                    bones_curved |= transforms[node].curved
                 node = parents.get(node)
         if bone_tracks or bone_bindings:
             rest = {node: armature.data.bones[name].matrix_local.copy() for node, name in names.items()}
             correction = {node: rest_inputs[node].inverted_safe() @ matrix for node, matrix in rest.items()}
             previous = {}
-            for tick in sorted(bone_tracks or {0}):
+            for tick in sample_ticks(bone_tracks, ticks_per_frame, bones_curved) or [0]:
                 worlds = {}
 
                 def world_at(node, ancestors=frozenset()):

@@ -27,7 +27,7 @@
 | 场景组织 | 节点父子关系、对象偏移、组头和静态仿射变换。兼容的几何实例共享同一份网格数据；源场景中的图层会导入为 Blender 集合。 |
 | 曲线、文本、相机与灯光 | 已保存的贝塞尔样条、基本形状参数、文本轮廓和 TextPlus 可编辑文本；透视及正交相机、物理相机的镜头参数、标准灯、已识别的测光灯，以及相机和灯光的朝向目标。 |
 | 材质与贴图 | 将已识别的材质参数与贴图映射到 Principled BSDF，包括标准 Bitmap 的平铺、指定 UV 通道、UDIM 和包含中文等 Unicode 字符的资产路径。找不到贴图、匹配到多个候选文件或遇到不支持的材质槽时，导入器会记录原因。 |
-| 骨架与动画 | 通用骨骼对象、已识别的 Skin 蒙皮权重、位置／旋转／缩放（PRS）轨道，以及可转换成 Blender 形态键的普通 Morpher 通道。部分关键帧轨道采用线性插值。 |
+| 骨架与动画 | 通用骨骼对象、已识别的 Skin 蒙皮权重、位置／旋转／缩放（PRS）轨道，以及可转换成 Blender 形态键的普通 Morpher 通道。Bezier 和 TCB 的位置、旋转和缩放关键帧按保存的切线和 TCB 参数求值，包括 3ds Max 3 的 Bezier 布局。Euler XYZ、Position XYZ 和 Morpher 权重轨道在保存的值之间采用线性插值。 |
 
 **在 Blender 中查找网格属性。** 顶点透明度保存在面角浮点属性 `max_vertex_alpha` 中；源文件同时含顶点色时，透明度也会写入 `Color` 的 A 分量。顶点照明保存在 `Illumination` 中。UVW 中的非零 W 分量保存在 `UVMap_W` 等配套属性中。超出 Blender 原生 UV 层数量上限的通道，会以同名的三分量面角向量属性保留。
 
@@ -57,6 +57,7 @@ Blender 5.2 LTS 和 5.3 分别对同一批 **119 份真实 MAX 文件**进行了
 
 ```sh
 blender --background --factory-startup --python-exit-code 1 --python tests/smoke_import.py
+blender --background --factory-startup --python-exit-code 1 --python tests/check_key_curves.py
 ```
 
 如有本地 Studio 模板和预设目录，可运行第一条命令检查真实场景。第二条命令可批量检查一个或多个 MAX 文件或目录，并列出被跳过的对象类型。外部样例需要单独准备，请将命令中的路径替换为实际路径。
